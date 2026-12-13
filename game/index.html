@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Emberfall Tactics — turn-based tactics</title>
+<link rel="stylesheet" href="./style.css">
+</head>
+<body>
+<div id="stage">
+  <div id="app">
+    <header id="topbar">
+      <div id="brand">
+        <div id="logo">EMBERFALL <span>TACTICS</span></div>
+        <div id="objective">Defeat the raiders holding the ford</div>
+      </div>
+      <div id="battle-status">
+        <div id="map-name">Map 1 · Ember Ford</div>
+        <div id="round-label">ROUND 1 · YOUR MOVE</div>
+      </div>
+      <div id="top-actions">
+        <button id="btn-difficulty" class="chip" title="Toggle difficulty">NORMAL</button>
+        <button id="btn-sound" class="chip" title="Sound on or off (M)">SOUND ON</button>
+        <button id="btn-help" class="chip" title="How to play (H)">? HELP</button>
+        <button id="btn-menu" class="chip" title="Campaign map select">MAPS</button>
+      </div>
+    </header>
+
+    <section id="initiative-wrap" aria-label="Turn order">
+      <div id="initiative-label">TURN ORDER</div>
+      <div id="initiative"></div>
+      <div id="score-strip"></div>
+    </section>
+
+    <main id="layout">
+      <div id="board-wrap">
+        <canvas id="board" width="792" height="594" aria-label="Tactics grid. Click a blue tile to move, click a ringed enemy to preview an attack."></canvas>
+        <div id="banner" class="hidden"></div>
+      </div>
+
+      <aside id="panel">
+        <div id="unit-card"></div>
+        <div id="action-box"></div>
+        <div id="controls">
+          <button id="btn-ability" class="action primary">ABILITY</button>
+          <button id="btn-undo" class="action">UNDO MOVE</button>
+          <button id="btn-wait" class="action">WAIT</button>
+          <button id="btn-end" class="action end">END TURN ▸</button>
+        </div>
+        <div id="terrain-legend">
+          <span><i class="sw forest"></i>Forest cover</span>
+          <span><i class="sw hill"></i>Hill +range</span>
+          <span><i class="sw river"></i>River blocked</span>
+          <span><i class="sw fort"></i>Fort heals</span>
+        </div>
+        <div id="log-wrap">
+          <div id="log-title">BATTLE LOG</div>
+          <div id="log"></div>
+        </div>
+      </aside>
+    </main>
+
+    <div id="overlay" class="hidden"></div>
+    <p id="status" role="status" aria-live="polite"></p>
+  </div>
+</div>
+<script type="module" src="./src/main.js"></script>
+</body>
+</html>
