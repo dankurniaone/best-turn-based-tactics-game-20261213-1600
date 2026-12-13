@@ -1,167 +1,139 @@
-// Emberfall Tactics side-panel and overlay markup: unit card, damage
-// forecast, turn order chips, help sheet, campaign menu, end screen.
-import { CLASSES, MAPS, TERRAIN } from './classes.js';
-import { forecast } from './engine.js';
+// Bellwarden panel HTML: turn order, unit card, exact forecast, help, endings.
+import { KINDS, MAPS } from './data.js';
+import { boss, foes, integrity, integrityMax, telegraphAt, terrainAt, wardens } from './engine.js';
 
-export const esc = (s) => String(s).replace(/[&<>"]/g, (c) => (
-  { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]
-));
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
-export function initiativeHtml(state) {
-  return state.order.map((id, i) => {
-    const u = state.units.find((unit) => unit.id === id);
-    if (!u) return '';
-    const c = CLASSES[u.cls];
-    const cls = ['turn-chip', u.side, i === state.turnIndex ? 'active' : '', i < state.turnIndex || !u.alive ? 'done' : ''].join(' ');
-    return `<div class="${cls}" title="${esc(u.name)} the ${c.title}">
-      <div class="face" style="background:${c.color}">${c.glyph}</div>
-      <div class="who"><b>${esc(u.name)}</b><small>${u.alive ? u.hp + ' HP' : 'fallen'}</small></div>
-    </div>`;
+export function turnOrderHtml(state, selectedId) {
+  const chips = wardens(state).map((w) => {
+    const cls = ['chip-unit', w.alive ? '' : 'dead', w.acted ? 'done' : '', w.id === selectedId ? 'active' : ''].join(' ');
+    return `<div class="${cls}" style="--c:${KINDS[w.kind].color}"><b>${esc(w.name)}</b><span>${w.alive ? `${w.hp} HP` : 'down'}${w.acted && w.alive ? ' · done' : ''}</span></div>`;
   }).join('');
+  const b = boss(state);
+  return `${chips}<div class="chip-unit foe"><b>⚠ ${esc(b.name)}</b><span>${Math.max(0, b.hp)} HP · hits in red</span></div>`;
 }
 
 export function scoreHtml(state) {
-  const p = state.units.filter((u) => u.alive && u.side === 'player').length;
-  const e = state.units.filter((u) => u.alive && u.side === 'enemy').length;
-  return `<span class="p">YOU ${p}</span> vs <span class="e">${e} FOES</span>`;
-}
-
-function statusLine(unit) {
-  const bits = [];
-  if (unit.poison > 0) bits.push(`Poisoned (${unit.poison} rounds, -4 HP)`);
-  if (unit.stun > 0) bits.push('Stunned: loses next turn');
-  if (unit.shield > 0) bits.push(`Shield ${unit.shield}`);
-  if (unit.cooldownLeft > 0) bits.push(`${CLASSES[unit.cls].ability} ready in ${unit.cooldownLeft}`);
-  return bits.join(' · ');
+  const city = integrity(state), cityMax = integrityMax(state);
+  return `<div class="score-box"><span>CITY</span><b>${city}/${cityMax}</b>
+    <div class="bar"><i style="width:${cityMax ? (city / cityMax) * 100 : 0}%"></i></div></div>
+    <div class="score-box"><span>FOES</span><b>${foes(state).length}</b></div>`;
 }
 
 export function unitCardHtml(state, unit) {
-  if (!unit) return '<p>No unit selected.</p>';
-  const c = CLASSES[unit.cls];
-  const ground = TERRAIN[state.rows[unit.y][unit.x]];
-  const range = unit.range[0] === unit.range[1] ? `${unit.range[0]}` : `${unit.range[0]}-${unit.range[1]}`;
-  return `
-    <div class="head">
-      <div class="face" style="background:${c.color}">${c.glyph}</div>
-      <div><h2>${esc(unit.name)}</h2><div class="cls">${c.title} · on ${ground.name}</div></div>
-      <div class="side-tag ${unit.side}">${unit.side === 'player' ? 'YOUR SQUAD' : 'ENEMY'}</div>
+  if (!unit) return '<div class="card empty">Click a warden. Red tiles land when you end the round.</div>';
+  const k = KINDS[unit.kind];
+  const ground = terrainAt(state, unit.x, unit.y);
+  const danger = telegraphAt(state, unit.x, unit.y).reduce((s, t) => s + t.dmg, 0);
+  return `<div class="card">
+    <div class="card-head"><span class="badge" style="background:${k.color}">${esc(k.label[0])}</span>
+      <div><h2>${esc(unit.name)}</h2><p>${esc(k.label)} · on ${esc(ground.name)}${unit.shield ? ` · ⛨${unit.shield}` : ''}</p></div>
+      <span class="side ${unit.side}">${unit.side === 'player' ? 'WARDEN' : 'FOE'}</span></div>
+    <div class="hpbar"><i style="width:${(unit.hp / unit.max) * 100}%;background:${unit.side === 'player' ? '#38d6c4' : '#ff5252'}"></i>
+      <span>${unit.hp} / ${unit.max} HP</span></div>
+    <div class="stats">
+      <div><span>WEAPON</span><b>${unit.dmg} dmg</b></div>
+      <div><span>MOVE</span><b>${unit.move}</b></div>
+      <div><span>RANGE</span><b>${unit.min}–${unit.maxRange}</b></div>
+      <div><span>SHOVE</span><b>${unit.push > 0 ? `push ${unit.push}` : unit.push < 0 ? `drag ${-unit.push}` : '—'}</b></div>
     </div>
-    <div class="hpbar ${unit.side}"><i style="width:${Math.max(0, unit.hp / unit.maxHp * 100)}%"></i>
-      <b>${unit.hp} / ${unit.maxHp} HP${unit.shield ? ' · shield ' + unit.shield : ''}</b></div>
-    <div class="stat-grid">
-      <div class="stat"><small>ATTACK</small><b>${unit.atk}</b></div>
-      <div class="stat"><small>DEFENCE</small><b>${unit.def}</b></div>
-      <div class="stat"><small>MOVE</small><b>${unit.move}</b></div>
-      <div class="stat"><small>RANGE</small><b>${range}</b></div>
-      <div class="stat"><small>SPEED</small><b>${unit.speed}</b></div>
-    </div>
-    <p class="blurb"><b>${c.ability}.</b> ${c.blurb}</p>
-    <div class="status-line">${esc(statusLine(unit))}</div>`;
-}
-
-export function forecastHtml(state, attacker, defender, abilityMode) {
-  const piercing = abilityMode && CLASSES[attacker.cls].ability === 'Piercing Shot';
-  const fc = forecast(state, attacker, defender, { piercing });
-  const ability = abilityMode ? CLASSES[attacker.cls].ability : 'Attack';
-  const counter = fc.counter
-    ? `${fc.counter.dmgMin}-${fc.counter.dmgMax} dmg · ${fc.counter.hit}%`
-    : 'none (out of their range)';
-  const notes = [fc.coverNote, fc.hillNote].filter(Boolean).join(' · ');
-  return `
-    <h3>${ability.toUpperCase()} FORECAST${fc.lethal ? ' · CAN KILL' : ''}</h3>
-    <div class="forecast">
-      <div class="side"><b>${esc(attacker.name)}</b><small>${CLASSES[attacker.cls].title} · ${attacker.hp} HP</small></div>
-      <div class="vs">⚔</div>
-      <div class="side"><b>${esc(defender.name)}</b><small>${CLASSES[defender.cls].title} · ${defender.hp} HP</small></div>
-    </div>
-    <div class="forecast-nums">
-      <div><small>HIT CHANCE</small><b>${fc.hit}%</b></div>
-      <div><small>DAMAGE</small><b>${fc.dmgMin}-${fc.dmgMax}</b></div>
-      <div><small>CRIT</small><b>${fc.crit}%</b></div>
-    </div>
-    <p style="margin-top:8px">Counter: <b>${counter}</b>. Ground: ${esc(notes)}.</p>
-    <button id="btn-strike">${abilityMode ? 'USE ' + ability.toUpperCase() : 'STRIKE'} ▸</button>
-    <button id="btn-cancel-target">Back (Esc)</button>`;
-}
-
-export function hintHtml(title, body) {
-  return `<h3>${esc(title)}</h3><p>${body}</p>`;
-}
-
-export function menuHtml(unlocked) {
-  const cards = MAPS.map((map, i) => `
-    <button class="map-card" data-map="${i}">
-      <b>${esc(map.name)}</b>
-      <p>${esc(map.objective)}.</p>
-      <div class="foes">${map.enemy.length} foes${map.wave ? ' + reinforcements' : ''}${i < unlocked ? ' · cleared ✓' : ''}</div>
-    </button>`).join('');
-  return `<div class="sheet">
-    <h1>EMBERFALL <span>TACTICS</span></h1>
-    <p class="sub">Five heroes, three maps, one burning sky. Units act in speed order.
-    Move on the blue tiles, check the forecast, then strike. Forest hides you, hills
-    stretch a bow, forts patch wounds, and the river only crosses at the bridge.</p>
-    <div class="map-cards">${cards}</div>
-    <div class="btn-row">
-      <button class="big-btn" data-map="0">START CAMPAIGN ▸</button>
-      <button class="ghost-btn" id="menu-help">HOW TO PLAY</button>
-    </div>
-    <p class="sub" style="margin-top:14px">Mouse or keyboard: arrows move the cursor, Enter confirms,
-    E ends the turn, U undoes a move, H opens help, M mutes.</p>
+    <p class="blurb"><b>${esc(k.weapon)}.</b> ${esc(k.blurb)}</p>
+    ${k.abilityText ? `<p class="blurb ability"><b>${esc(k.ability)}${unit.cooldown ? ` (ready in ${unit.cooldown})` : ' ready'}.</b> ${esc(k.abilityText)}</p>` : ''}
+    ${danger ? `<p class="danger">⚠ Standing in the red: takes ${danger} when the round ends.</p>` : ''}
   </div>`;
+}
+
+export function forecastHtml(state, attacker, target, forecast) {
+  const k = KINDS[attacker.kind];
+  return `<div class="forecast">
+    <h3>EXACT FORECAST — no dice</h3>
+    <div class="vs"><div><b>${esc(attacker.name)}</b><span>${esc(k.weapon)}</span></div>
+      <div class="vs-x">➜</div>
+      <div><b>${esc(target.name)}</b><span>${target.hp} HP</span></div></div>
+    <div class="stats big">
+      <div><span>DAMAGE</span><b>${forecast.total}</b></div>
+      <div><span>DIRECT</span><b>${forecast.direct}</b></div>
+      <div><span>SHOVE</span><b>${forecast.extra ? `+${forecast.extra}` : '0'}</b></div>
+      <div><span>RESULT</span><b>${forecast.kills ? 'SINKS IT' : `${target.hp - forecast.total} HP left`}</b></div>
+    </div>
+    <p class="blurb">${esc(forecast.pushText)}.${forecast.cover ? ' Rubble cover cuts 1.' : ''}
+      ${forecast.inRed ? ' It lands in another foe\'s red and takes that hit too.' : ''}</p>
+    <button id="btn-strike" class="strike">STRIKE ▸</button>
+    <button id="btn-back" class="back">Back (Esc)</button>
+  </div>`;
+}
+
+export function hintHtml(state, selected, abilityArmed) {
+  if (state.over) return '<div class="hint">The harbor decides. Pick another map above.</div>';
+  if (abilityArmed && selected) return `<div class="hint armed">${esc(KINDS[selected.kind].ability)} armed. Click a target tile. Esc cancels.</div>`;
+  if (!selected) return '<div class="hint">Your round. Click any warden who has not acted. <b>Red tiles</b> are enemy attacks that land at round end — step out, or shove the attacker\'s friends in.</div>';
+  const bits = [];
+  if (!selected.moved) bits.push('click a teal tile to move');
+  if (!selected.acted) bits.push('click a ringed foe to preview the exact hit');
+  if (selected.moved && selected.acted) bits.push('done — pick the next warden');
+  return `<div class="hint"><b>${esc(selected.name)}</b>: ${bits.join(', ')}. Undo and Wait are below.</div>`;
 }
 
 export function helpHtml() {
-  const rows = Object.values(CLASSES).map((c) => `<tr>
-    <td><b style="color:${c.color}">${c.glyph}</b> ${c.title}</td>
-    <td>${c.hp}</td><td>${c.atk}</td><td>${c.move}</td>
-    <td>${c.range[0] === c.range[1] ? c.range[0] : c.range[0] + '-' + c.range[1]}</td>
-    <td>${c.ability}</td></tr>`).join('');
   return `<div class="sheet">
-    <h2>How to play</h2>
-    <div class="help-grid">
-      <div><b>Turn order.</b> Everyone acts once per round, fastest first. The strip on top shows who is next.</div>
-      <div><b>Move, then act.</b> Blue tiles are reachable. Red rings are enemies in range. Undo takes a move back.</div>
-      <div><b>Forecast first.</b> Clicking a foe shows hit chance, damage, crit and the counter before you commit.</div>
-      <div><b>Terrain.</b> Forest: -25% to be hit. Hill: +1 range, +15% hit. Fort: heal 6, +3 defence. River: blocked.</div>
-      <div><b>Status.</b> Poison ticks 4 a round, stun eats a turn, shields soak damage before HP.</div>
-      <div><b>Abilities.</b> Each class has one, on a cooldown. The cleric mends and cleanses every turn.</div>
-      <div><b>Enemy brain.</b> Foes focus your healer, take kills, hold cover, heal their own and retreat when hurt.</div>
-      <div><b>Emberfall.</b> Past round 20 embers rain for 3 damage a round, so no battle stalls forever.</div>
+    <h1>How Bellwarden works</h1>
+    <p class="lede">A Leviathan is eating the harbor. You command four warden machines.
+    Kill it before the buildings, or your wardens, run out.</p>
+    <div class="cols">
+      <div><h3>1 · Read the red</h3><p>Every foe paints its attack in red before you move.
+      Those tiles land exactly as shown when you end the round. They hit foes and
+      buildings too, so a good shove turns an enemy attack into your weapon.</p></div>
+      <div><h3>2 · Move, then act</h3><p>Each warden moves once and acts once, in any order.
+      Click a teal tile to move, a ringed foe to see the exact forecast. There are no dice:
+      the number shown is the number dealt.</p></div>
+      <div><h3>3 · Shove everything</h3><p>Weapons push or drag. Walls and buildings add
+      2 collision damage. Harbor water adds 3, then 1 a round. Rubble cover cuts 1.
+      Piers give ranged wardens +1 range.</p></div>
+      <div><h3>4 · Mind the tide</h3><p>From round 4 the tide takes a row each round.
+      The blue row is next. Reinforcements crawl out on rounds 3 and 6.
+      Abilities recharge in 3 rounds.</p></div>
     </div>
-    <table class="class-table">
-      <tr><th>CLASS</th><th>HP</th><th>ATK</th><th>MOVE</th><th>RANGE</th><th>ABILITY</th></tr>
-      ${rows}
-    </table>
-    <div class="btn-row"><button class="big-btn" id="help-close">BACK TO BATTLE ▸</button></div>
+    <p class="keys">Mouse plays everything. Keys: arrows/WASD move the cursor, Enter confirms,
+    Tab next warden, Space wait, E end round, U undo move, H help, M sound.</p>
+    <button id="btn-close-overlay" class="strike">BACK TO THE HARBOR</button>
   </div>`;
 }
 
-export function endHtml(state, campaignDone) {
-  const won = state.winner === 'player';
-  const survivors = state.units.filter((u) => u.alive && u.side === 'player').length;
-  const title = won
-    ? (campaignDone ? 'THE SKY CLEARS' : 'VICTORY')
-    : 'THE SQUAD FALLS';
-  const body = won
-    ? (campaignDone
-      ? 'Kharv is down, the bastion is yours, and the embers finally cool. Campaign complete.'
-      : `${state.map.name} is yours. The squad marches on.`)
-    : 'The embers take another banner. Rework the plan: hold cover, kill their healer first, spread out against nova.';
+export function menuHtml(unlocked) {
+  const cards = MAPS.map((m, i) => `
+    <button class="map-card" data-map="${i}" ${i > unlocked ? 'disabled' : ''}>
+      <b>${esc(m.name)}</b><span>${esc(m.objective)}</span>
+      <em>${i > unlocked ? 'Win the map before this one' : 'Play'}</em>
+    </button>`).join('');
   return `<div class="sheet">
-    <h1>${title}</h1>
-    <p class="sub">${body}</p>
-    <div class="end-stats">
-      <div><small>ROUNDS</small><b>${state.round}</b></div>
-      <div><small>SURVIVORS</small><b>${survivors}/5</b></div>
-      <div><small>DAMAGE DEALT</small><b>${state.stats.dealtPlayer}</b></div>
-      <div><small>FOES FELLED</small><b>${state.stats.killsPlayer}</b></div>
+    <h1>Bellwarden</h1>
+    <p class="lede">Four warden machines. One Leviathan with the harbor bell in its teeth.
+    Every enemy attack is painted red before it lands. Shove the sea back.</p>
+    <div class="map-row">${cards}</div>
+    <p class="keys">Turn-based tactics: grid, move and range, turn order, exact forecasts, a map that ends.</p>
+  </div>`;
+}
+
+export function endHtml(state, hasNext) {
+  const won = state.winner === 'player';
+  const s = state.stats;
+  return `<div class="sheet end">
+    <h1>${won ? 'THE BELL RINGS AGAIN' : 'THE HARBOR GOES QUIET'}</h1>
+    <p class="lede">${won
+      ? `${esc(state.map.name)} is safe. City integrity ${integrity(state)}/${integrityMax(state)} after ${state.round} rounds.`
+      : `The Leviathan keeps the bell. It had ${Math.max(0, boss(state).hp)} HP left.`}</p>
+    <div class="stats big">
+      <div><span>DAMAGE DEALT</span><b>${s.dealt}</b></div>
+      <div><span>SHOVES</span><b>${s.pushes}</b></div>
+      <div><span>INTO THE WATER</span><b>${s.drowned}</b></div>
+      <div><span>BUILDINGS LOST</span><b>${s.buildingsLost}</b></div>
+      <div><span>MENDED</span><b>${s.healed}</b></div>
+      <div><span>ROUNDS</span><b>${state.round}</b></div>
     </div>
-    <p class="sub">Damage taken ${state.stats.dealtEnemy} · misses ${state.stats.misses} ·
-    healing done ${state.stats.heals} · seed ${state.seed} · ${state.difficulty}</p>
-    <div class="btn-row">
-      ${won && !campaignDone ? '<button class="big-btn" id="end-next">NEXT MAP ▸</button>' : ''}
-      <button class="${won && !campaignDone ? 'ghost-btn' : 'big-btn'}" id="end-retry">PLAY AGAIN</button>
-      <button class="ghost-btn" id="end-menu">CAMPAIGN MAPS</button>
+    <div class="end-row">
+      ${won && hasNext ? '<button id="btn-next-map" class="strike">NEXT MAP ▸</button>' : ''}
+      <button id="btn-retry" class="strike">${won ? 'PLAY AGAIN' : 'TRY AGAIN'}</button>
+      <button id="btn-menu2" class="back">Maps</button>
     </div>
   </div>`;
 }
