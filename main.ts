@@ -1,37 +1,37 @@
 // Hands the game in: copies game/ and screenshots/ to /output (or
 // MAKEFUN_OUTPUT_DIR) and writes dossier.json. Before that it autopilots
-// seeded battles on all three maps through the game's own engine and
-// refuses to hand in a build whose battles do not finish.
+// battles on all three maps through the game's own engine and refuses to
+// hand in a build whose battles do not finish.
 import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildDossier, type DossierCaps } from './vendor/makefun-game.ts';
 // @ts-ignore: plain JS game module, shared with the browser build.
-import { playBattle } from './game/src/selftest.js';
+import { playGame } from './game/src/selftest.js';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
 const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-// Self-test: 36 seeded battles, greedy autopilot against the raiders.
-// Deterministic seeds, so both grader runs print and write the same bytes.
+// Self-test: greedy hero autopilot against the raider AI, every map on
+// both difficulties. Deterministic, so both grader runs agree byte for byte.
 let finished = 0;
-let playerWins = 0;
-let totalRounds = 0;
+let heroWins = 0;
+let totalTurns = 0;
 for (let map = 0; map < 3; map++) {
-  for (let i = 0; i < 12; i++) {
-    const result = playBattle(map, 1000 + map * 977 + i * 131, 'normal');
-    if (!result.over) {
-      console.error(`self-test: map ${map + 1} battle did not finish`);
+  for (const difficulty of ['normal', 'hard']) {
+    const game = playGame(map, difficulty);
+    if (!game.over) {
+      console.error(`self-test: map ${map + 1} ${difficulty} battle did not finish`);
       process.exit(1);
     }
     finished++;
-    totalRounds += result.round;
-    if (result.winner === 'player') playerWins++;
+    totalTurns += game.turn;
+    if (game.won) heroWins++;
   }
 }
 console.log(
-  `night freight self-test: ${finished}/36 autopilot battles finished, ` +
-  `crew won ${playerWins}, average ${(totalRounds / finished).toFixed(1)} rounds`,
+  `thornvale self-test: ${finished}/6 autopilot battles finished, ` +
+  `heroes won ${heroWins}, average ${(totalTurns / finished).toFixed(1)} turns`,
 );
 
 mkdirSync(out, { recursive: true });
@@ -49,4 +49,4 @@ const caps: DossierCaps = {
   game_path_max_bytes: 1000,
 };
 writeFileSync(join(out, 'dossier.json'), buildDossier(out, caps));
-console.log('night freight: game, screenshots and dossier.json written to ' + out);
+console.log('thornvale: game, screenshots and dossier.json written to ' + out);

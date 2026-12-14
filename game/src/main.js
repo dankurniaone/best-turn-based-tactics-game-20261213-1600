@@ -1,286 +1,532 @@
-// Night Freight UI: click crew, teal tile, ringed raider. Exact forecast,
-// undo move, keyboard, map select, help, and ?shot= states for screenshots.
+// THORNVALE browser UI: selection, move/attack flow, forecast panel,
+// turn order strip, keyboard play, overlays, and screenshot states.
+
 import {
-  createGame, alive, unitAt, legalMoves, attackTargets, forecast, doMove,
-  doAttack, doAbility, canAbility, abilityTargets, endRound, grade,
-  cargoLeft, detachRound, effectiveRange, MAPS, W, H,
+  CLASSES, TERRAIN, MAPS, newGame, reachable, threatTiles, pathTo,
+  forecast, attack, heal, moveUnit, endPlayerPhase, unitAt, tileAt,
+  rangeOf, alive, key, dist,
 } from './engine.js';
-import { draw, CELL, OX, OY } from './render.js';
-import { sfx, setMuted, isMuted } from './audio.js';
+import { drawBoard, TILE } from './render.js';
+import { sfx, setSound, soundOn } from './audio.js';
 
 const $ = id => document.getElementById(id);
-const params = new URLSearchParams(location.search);
-let mapIndex = Math.min(2, Math.max(0, Number(params.get('map') || 0)));
-let difficulty = params.get('difficulty') === 'hard' ? 'hard' : 'normal';
-let seed = Number(params.get('seed') || 7);
-let s = createGame(mapIndex, seed, difficulty);
-let selected = alive(s, 'crew')[0];
-let hover = null;
-let undoStack = [];
-let abilityArmed = false;
-
-function snapshot() {
-  return JSON.stringify(s, (k, v) => (k === 'rand' ? undefined : v instanceof Map ? [...v] : v instanceof Set ? [...v] : v));
-}
-function restore(json) {
-  const raw = JSON.parse(json);
-  raw.crates = new Map(raw.crates);
-  raw.lanterns = new Set(raw.lanterns);
-  raw.rand = Math.random;
-  s = raw;
-  selected = alive(s, 'crew').find(u => !u.moved || !u.acted) || alive(s, 'crew')[0];
-}
-
-function render() {
-  const ctx = $('board').getContext('2d');
-  draw(ctx, s, { selected, cursor: hover });
-  $('map-name').textContent = `Map ${mapIndex + 1} · ${s.map.name}`;
-  $('round-label').textContent = s.over
-    ? (s.winner === 'player' ? 'STATION REACHED' : 'TRAIN LOST')
-    : `ROUND ${s.round} / ${s.map.station} · ${detachRound(s) ? '⚠ REAR CAR FALLS' : 'YOUR MOVE'}`;
-  $('progress-bar').style.width = Math.min(100, (s.round - 1) / s.map.station * 100) + '%';
-  $('btn-difficulty').textContent = difficulty.toUpperCase();
-
-  const init = $('initiative');
-  init.innerHTML = '';
-  for (const u of s.units.filter(u => u.side === 'crew')) {
-    const d = document.createElement('div');
-    d.className = 'init-card' + (u === selected ? ' selected' : '') + (!u.alive ? ' dead' : u.moved && u.acted ? ' done' : '');
-    d.style.borderTopColor = u.color; d.style.borderTopWidth = '5px';
-    d.innerHTML = `<b>${u.name}</b><small>${u.title} · ${Math.max(0, u.hp)}/${u.maxHp} HP${u.cd ? ' · ability ' + u.cd : ''}</small>`;
-    d.onclick = () => { if (u.alive) { selected = u; abilityArmed = false; render(); } };
-    init.appendChild(d);
-  }
-  $('score-strip').innerHTML =
-    `<div class="score-box"><small>ENGINE</small><b>${Math.max(0, s.engineHp)}/${s.engineMax}</b></div>` +
-    `<div class="score-box"><small>RAIDERS</small><b>${alive(s, 'foe').length}</b></div>` +
-    `<div class="score-box"><small>CARGO</small><b>${cargoLeft(s)}</b></div>` +
-    `<div class="score-box"><small>CUTS LEFT</small><b>${s.cutCharges}</b></div>`;
-
-  renderCard();
-  renderAction();
-  $('log').innerHTML = s.log.slice(-6).map(l => `<div>${l}</div>`).join('');
-  const banner = $('banner');
-  if (s.banner) { banner.textContent = s.banner; banner.classList.remove('hidden'); }
-  else banner.classList.add('hidden');
-  $('btn-ability').disabled = !selected || !canAbility(s, selected);
-  $('btn-ability').textContent = selected?.ability
-    ? `${selected.ability.toUpperCase()}${selected.kind === 'brakeman' ? ' (' + s.cutCharges + ')' : selected.cd ? ' · ' + selected.cd : ''}`
-    : 'ABILITY';
-  $('btn-undo').disabled = !undoStack.length;
-  $('btn-wait').disabled = !selected || s.over;
-  $('btn-end').disabled = s.over;
-  if (s.over) showEnd();
-}
-
-function renderCard() {
-  const u = hover && unitAt(s, hover.x, hover.y) ? unitAt(s, hover.x, hover.y) : selected;
-  if (!u) { $('unit-card').innerHTML = '<h2>No crew standing</h2>'; return; }
-  $('unit-card').innerHTML = `
-    <h2 style="color:${u.color}">${u.name}</h2>
-    <div class="sub">${u.title} · ${u.side === 'crew' ? 'your crew' : 'raider'} · ${u.weapon}</div>
-    <div class="hpbar"><i style="width:${Math.max(0, u.hp) / u.maxHp * 100}%"></i></div>
-    <div class="stats">
-      <div class="stat"><small>HP</small><b>${Math.max(0, u.hp)}/${u.maxHp}</b></div>
-      <div class="stat"><small>WEAPON</small><b>${u.dmg} dmg</b></div>
-      <div class="stat"><small>MOVE</small><b>${u.move}</b></div>
-      <div class="stat"><small>RANGE</small><b>${u.range > 1 ? '1–' + effectiveRange(s, u) : '1'}</b></div>
-    </div>
-    <p>${u.side === 'crew'
-      ? `<b>${u.ability}.</b> ${u.abilityText}`
-      : u.kind === 'sapper' ? 'Runs for the engine and plants charges. Kill him first.'
-      : u.kind === 'brute' ? 'A wall of a man with a sledge. Shove him off or cut his car.'
-      : 'Boards from the rear and works toward the engine. Cargo is fair game too.'}</p>`;
-}
-
-function renderAction() {
-  const box = $('action-box');
-  const target = hover ? unitAt(s, hover.x, hover.y) : null;
-  if (s.over) {
-    box.innerHTML = `<div class="kicker">RUN OVER</div><h3>${s.winner === 'player' ? 'The station lanterns rise ahead.' : 'The desert keeps the train.'}</h3><p>Grade ${grade(s)} · ${s.kills} raiders stopped · ${cargoLeft(s)} cargo delivered.</p>`;
-    return;
-  }
-  if (abilityArmed && selected) {
-    box.innerHTML = `<div class="kicker">ABILITY ARMED</div><h3>${selected.ability}</h3><p>${selected.kind === 'conductor' ? 'Click a hurt ally to rally them.' : selected.abilityText + ' Click ABILITY again to confirm.'}</p>`;
-    return;
-  }
-  if (selected && target && target.side === 'foe' && attackTargets(s, selected).includes(target)) {
-    const f = forecast(s, selected, target);
-    box.innerHTML = `<div class="kicker">EXACT FORECAST — NO DICE</div>
-      <h3>${selected.name} → ${target.name}</h3>
-      <p><b>${f.dmg} damage</b>${f.cover ? ' (crate cover −1)' : ''}${f.shove ? ', then shoved one tile' : ''}.
-      ${f.kills ? 'That kills him.' : `He survives on ${target.hp - f.dmg} HP.`} Click to strike.</p>`;
-    return;
-  }
-  if (detachRound(s)) {
-    box.innerHTML = `<div class="kicker">⚠ COUPLING FAILING</div><h3>The rear car falls at round end</h3>
-      <p>Everyone standing on the red hatch drops with it, crew included. Raiders know it too and will run forward. Ike can cut it early instead.</p>`;
-    return;
-  }
-  box.innerHTML = `<div class="kicker">YOUR MOVE</div><h3>${selected ? selected.name + ' is ready' : 'Pick a crew member'}</h3>
-    <p>Click a teal tile to move, a ringed raider to see the forecast. Sappers run for the engine. Lanterns stretch ranged weapons. The rear car falls every third round.</p>`;
-}
-
-function pick(x, y) {
-  if (s.over) return;
-  const u = unitAt(s, x, y);
-  if (abilityArmed && selected) {
-    if (selected.kind === 'conductor' && u && abilityTargets(s, selected).includes(u)) {
-      undoStack.push(snapshot());
-      doAbility(s, selected, u); sfx.bell(); abilityArmed = false; afterAction(); return;
-    }
-    abilityArmed = false;
-  }
-  if (u && u.side === 'crew') { selected = u; render(); return; }
-  if (!selected) return;
-  if (u && u.side === 'foe' && attackTargets(s, selected).includes(u)) {
-    undoStack.push(snapshot());
-    doAttack(s, selected, u);
-    (selected.range > 1 ? sfx.shot : sfx.clang)();
-    afterAction(); return;
-  }
-  if (legalMoves(s, selected).some(m => m.x === x && m.y === y)) {
-    undoStack.push(snapshot());
-    doMove(s, selected, x, y); sfx.move(); render();
-  }
-}
-function afterAction() {
-  const next = alive(s, 'crew').find(u => !u.moved || !u.acted);
-  if (selected && selected.moved && selected.acted && next) selected = next;
-  render();
-}
-
 const canvas = $('board');
-function cellFromEvent(e) {
-  const r = canvas.getBoundingClientRect();
-  const x = Math.floor(((e.clientX - r.left) * canvas.width / r.width - OX) / CELL);
-  const y = Math.floor(((e.clientY - r.top) * canvas.height / r.height - OY) / CELL);
-  return x >= 0 && x < W && y >= 0 && y < H ? { x, y } : null;
-}
-canvas.addEventListener('click', e => { const c = cellFromEvent(e); if (c) pick(c.x, c.y); });
-canvas.addEventListener('mousemove', e => { hover = cellFromEvent(e); render(); });
+const ctx = canvas.getContext('2d');
 
-$('btn-ability').onclick = () => {
-  if (!selected || !canAbility(s, selected)) return;
-  if (selected.kind === 'conductor' && !abilityArmed) { abilityArmed = true; render(); return; }
-  undoStack.push(snapshot());
-  const wasCut = selected.kind === 'brakeman';
-  doAbility(s, selected);
-  abilityArmed = false;
-  (wasCut ? sfx.cut : sfx.bell)();
-  afterAction();
-};
-$('btn-undo').onclick = () => { const j = undoStack.pop(); if (j) { restore(j); abilityArmed = false; render(); } };
-$('btn-wait').onclick = () => { if (selected) { selected.moved = true; selected.acted = true; afterAction(); } };
-$('btn-end').onclick = () => {
-  undoStack = [];
-  endRound(s);
-  selected = alive(s, 'crew')[0] || null;
-  if (s.banner) sfx.cut(); else sfx.hurt();
-  if (s.over) (s.winner === 'player' ? sfx.win : sfx.lose)();
-  render();
-};
-$('btn-sound').onclick = () => { setMuted(!isMuted()); $('btn-sound').textContent = isMuted() ? 'SOUND OFF' : 'SOUND ON'; };
-$('btn-difficulty').onclick = () => { difficulty = difficulty === 'hard' ? 'normal' : 'hard'; restart(); };
-$('btn-help').onclick = showHelp;
-$('btn-menu').onclick = showMaps;
+let game = newGame(0, 'normal');
+let selected = null;      // hero currently giving orders
+let moveTiles = null;     // Map of reachable tiles for selected
+let threat = null;        // Set of tiles selected could strike
+let hover = null;         // {x, y} under the mouse / keyboard cursor
+let hoverPath = null;
+let undoState = null;     // {unit, x, y} before the last move
+let floaters = [];
+let busy = false;         // enemy phase resolving
 
-function restart() {
-  s = createGame(mapIndex, seed, difficulty);
-  selected = alive(s, 'crew')[0];
-  undoStack = []; abilityArmed = false;
-  $('overlay').classList.add('hidden');
-  render();
-}
-function overlay(html) {
-  const o = $('overlay');
-  o.innerHTML = `<div class="sheet">${html}</div>`;
-  o.classList.remove('hidden');
-}
-function showHelp() {
-  overlay(`<h2>How to run the Night Freight</h2>
-    <p><b>1. Hold the train.</b> Raiders board from the rear and work toward the engine. Sappers plant charges on it. Reach the station round with the engine alive.</p>
-    <p><b>2. Cars fall.</b> Every third round the rearmost car tears loose at round end. The red hatch is the warning. Anyone standing there falls, crew included.</p>
-    <p><b>3. Cut early.</b> Ike the Brakeman can sever the rear car on your terms, twice a run. Cargo on it is lost. Raiders on it are lost faster.</p>
-    <p><b>4. Use the train.</b> Crates give cover against shots. Lanterns add +1 range. Ike shoves raiders off the side. Mara heals, Vera shoots down a whole car, Bo repairs the engine.</p>
-    <p class="center">Keys: arrows move cursor, Enter picks, Tab next crew, Space waits, E ends round, U undoes, H help, M mute.</p>
-    <button onclick="document.getElementById('overlay').classList.add('hidden')">BACK TO THE TRAIN</button>`);
-}
-function showMaps() {
-  overlay(`<h2>Pick a run</h2>` + MAPS.map((m, i) =>
-    `<p class="center"><button class="${i === mapIndex ? '' : 'ghost'}" data-map="${i}">MAP ${i + 1} · ${m.name.toUpperCase()} · ${m.station} ROUNDS</button></p>`).join(''));
-  document.querySelectorAll('[data-map]').forEach(b => b.onclick = () => { mapIndex = Number(b.dataset.map); restart(); });
-}
-function showEnd() {
-  if (!$('overlay').classList.contains('hidden')) return;
-  const win = s.winner === 'player';
-  overlay(`<h1>${win ? 'STATION REACHED' : 'TRAIN LOST'}</h1>
-    <div class="big">${grade(s)}</div>
-    <p class="center">${s.kills} raiders stopped · ${s.fell} fell from the train · ${cargoLeft(s)} cargo delivered · engine ${Math.max(0, s.engineHp)}/${s.engineMax} HP</p>
-    <button id="again">RUN IT AGAIN</button><button class="ghost" id="maps2">MAPS</button>`);
-  $('again').onclick = restart;
-  $('maps2').onclick = showMaps;
-}
-
-document.addEventListener('keydown', e => {
-  const k = e.key.toLowerCase();
-  hover = hover || { x: selected?.x ?? 10, y: selected?.y ?? 2 };
-  if (k === 'arrowleft' || k === 'a') hover.x = Math.max(0, hover.x - 1);
-  else if (k === 'arrowright' || k === 'd') hover.x = Math.min(W - 1, hover.x + 1);
-  else if (k === 'arrowup' || k === 'w') hover.y = Math.max(0, hover.y - 1);
-  else if (k === 'arrowdown' || k === 's') hover.y = Math.min(H - 1, hover.y + 1);
-  else if (k === 'enter') { pick(hover.x, hover.y); return; }
-  else if (k === 'tab') {
-    e.preventDefault();
-    const crew = alive(s, 'crew');
-    selected = crew[(crew.indexOf(selected) + 1) % crew.length];
+function refreshOverlays() {
+  if (selected && !selected.acted && game.phase === 'player' && !game.over) {
+    moveTiles = reachable(game, selected).tiles;
+    threat = threatTiles(game, selected);
+  } else {
+    moveTiles = null;
+    threat = null;
   }
-  else if (k === ' ') { e.preventDefault(); $('btn-wait').click(); return; }
-  else if (k === 'c') { $('btn-ability').click(); return; }
-  else if (k === 'e') { $('btn-end').click(); return; }
-  else if (k === 'u') { $('btn-undo').click(); return; }
-  else if (k === 'h') { showHelp(); return; }
-  else if (k === 'm') { $('btn-sound').click(); return; }
+}
+
+function select(unit) {
+  selected = unit;
+  undoState = null;
+  refreshOverlays();
+  if (unit) sfx.select();
+  render();
+}
+
+function heroAt(x, y) {
+  const u = unitAt(game, x, y);
+  return u && u.side === 'hero' ? u : null;
+}
+
+function targetsInRange(unit) {
+  const [lo, hi] = rangeOf(game, unit);
+  return game.units.filter(u => u.hp > 0 && u.side === 'foe' &&
+    dist(unit, u) >= lo && dist(unit, u) <= hi);
+}
+
+function healTargets(unit) {
+  if (unit.cls !== 'cleric') return [];
+  const [lo, hi] = rangeOf(game, unit);
+  return game.units.filter(u => u.hp > 0 && u.side === 'hero' && u.id !== unit.id &&
+    u.hp < u.maxHp && dist(unit, u) >= lo && dist(unit, u) <= hi);
+}
+
+function afterAction(unit) {
+  undoState = null;
+  if (game.over) { selected = null; refreshOverlays(); render(); return; }
+  const next = alive(game, 'hero').find(u => !u.acted);
+  select(next || null);
+}
+
+function doAttack(attacker, defender) {
+  const events = attack(game, attacker, defender);
+  playEvents(events);
+  afterAction(attacker);
+}
+
+function doHeal(cleric, ally) {
+  const events = heal(game, cleric, ally);
+  playEvents(events);
+  afterAction(cleric);
+}
+
+function playEvents(events) {
+  for (const e of events) {
+    const target = game.units.find(u => u.id === e.defender);
+    const actor = game.units.find(u => u.id === e.attacker);
+    if (!target) continue;
+    if (e.type === 'heal') {
+      floaters.push({ x: target.x, y: target.y, text: '+' + e.dmg, color: '#4ade80', age: 0 });
+      sfx.heal();
+    } else {
+      floaters.push({ x: target.x, y: target.y, text: '-' + e.dmg, color: e.killed ? '#facc15' : '#f87171', age: 0 });
+      if (actor && (actor.cls === 'archer' || actor.cls === 'bowman')) sfx.bow();
+      else if (actor && (actor.cls === 'mage' || actor.cls === 'hexer')) sfx.fire();
+      else sfx.sword();
+      if (e.killed) sfx.fall();
+    }
+  }
+  animateFloaters();
+}
+
+let animating = false;
+function animateFloaters() {
+  if (animating) return;
+  animating = true;
+  let last = performance.now();
+  const step = now => {
+    const dt = now - last;
+    last = now;
+    for (const f of floaters) f.age += dt;
+    floaters = floaters.filter(f => f.age < 1100);
+    draw();
+    if (floaters.length) requestAnimationFrame(step);
+    else animating = false;
+  };
+  requestAnimationFrame(step);
+}
+
+function onTile(x, y) {
+  if (busy || game.over || game.phase !== 'player') return;
+  const clicked = unitAt(game, x, y);
+  if (selected && !selected.acted) {
+    // Strike a foe in range?
+    if (clicked && clicked.side === 'foe' && targetsInRange(selected).includes(clicked)) {
+      doAttack(selected, clicked);
+      return;
+    }
+    // Mend an ally?
+    if (clicked && clicked.side === 'hero' && healTargets(selected).includes(clicked)) {
+      doHeal(selected, clicked);
+      return;
+    }
+    // Move to a blue tile?
+    if (moveTiles && moveTiles.has(key(x, y)) && !(x === selected.x && y === selected.y)) {
+      undoState = { unit: selected, x: selected.x, y: selected.y };
+      moveUnit(game, selected, x, y);
+      sfx.move();
+      refreshOverlays();
+      render();
+      return;
+    }
+  }
+  const hero = heroAt(x, y);
+  if (hero && !hero.acted) select(hero);
+  else if (hero) { selected = hero; refreshOverlays(); render(); }
+}
+
+canvas.addEventListener('click', ev => {
+  const rect = canvas.getBoundingClientRect();
+  const x = Math.floor((ev.clientX - rect.left) / TILE);
+  const y = Math.floor((ev.clientY - rect.top) / TILE);
+  onTile(x, y);
+});
+
+canvas.addEventListener('mousemove', ev => {
+  const rect = canvas.getBoundingClientRect();
+  const x = Math.floor((ev.clientX - rect.left) / TILE);
+  const y = Math.floor((ev.clientY - rect.top) / TILE);
+  if (!hover || hover.x !== x || hover.y !== y) {
+    hover = { x, y };
+    updateHoverPath();
+    render();
+  }
+});
+canvas.addEventListener('mouseleave', () => { hover = null; hoverPath = null; render(); });
+
+function updateHoverPath() {
+  hoverPath = null;
+  if (selected && moveTiles && hover && moveTiles.has(key(hover.x, hover.y))) {
+    hoverPath = pathTo(reachable(game, selected), selected, hover.x, hover.y);
+  }
+}
+
+document.addEventListener('keydown', ev => {
+  if (!$('overlay').hidden) {
+    if (ev.key === 'Escape') hideOverlay();
+    return;
+  }
+  const k = ev.key.toLowerCase();
+  if (k === 'e' || k === ' ') { ev.preventDefault(); endTurn(); return; }
+  if (k === 'tab') {
+    ev.preventDefault();
+    const ready = alive(game, 'hero').filter(u => !u.acted);
+    if (ready.length) {
+      const i = selected ? ready.indexOf(selected) : -1;
+      select(ready[(i + 1) % ready.length]);
+    }
+    return;
+  }
+  if (k === 'escape') { select(null); return; }
+  if (k === 'u') { undoMove(); return; }
+  if (k === 'h') { showHelp(); return; }
+  if (k === 'm') {
+    setSound(!soundOn());
+    $('btn-sound').textContent = soundOn() ? 'SOUND ON' : 'SOUND OFF';
+    return;
+  }
+  if (!hover) hover = selected ? { x: selected.x, y: selected.y } : { x: 0, y: 0 };
+  if (k === 'arrowleft') hover.x = Math.max(0, hover.x - 1);
+  else if (k === 'arrowright') hover.x = Math.min(11, hover.x + 1);
+  else if (k === 'arrowup') hover.y = Math.max(0, hover.y - 1);
+  else if (k === 'arrowdown') hover.y = Math.min(8, hover.y + 1);
+  else if (k === 'enter') { onTile(hover.x, hover.y); return; }
   else return;
+  ev.preventDefault();
+  updateHoverPath();
   render();
 });
 
-// Screenshot states: real game states, arranged for the camera.
-const shot = params.get('shot');
-if (shot === 'cover' || shot === 'cut') {
-  // Play two quiet rounds so waves board, then stage round 3, the falling car.
-  s = createGame(0, seed, 'normal');
-  const place = (kind, x, y, hp) => {
-    const u = s.units.find(u => u.kind === kind && u.alive);
-    if (u) { u.x = x; u.y = y; if (hp) u.hp = hp; }
-    return u;
-  };
-  endRound(s); endRound(s); // now round 3, detach round, wave 2 aboard
-  place('conductor', 9, 2); place('brakeman', 6, 1); place('sharpshooter', 8, 2); place('stoker', 10, 3);
-  const foes = alive(s, 'foe');
-  const spots = [[1, 2], [2, 1], [4, 2], [5, 3], [3, 4], [6, 4]];
-  foes.forEach((f, i) => { if (spots[i]) { f.x = spots[i][0]; f.y = spots[i][1]; } });
-  selected = s.units.find(u => u.kind === 'sharpshooter');
-  const brute = foes.find(f => f.kind === 'brute') || foes[0];
-  if (brute) { brute.x = 4; brute.y = 2; hover = { x: 4, y: 2 }; }
-  s.log = ['Hooks clatter on the rear cars. More raiders board.',
-    'Red hatch: the rear car falls at the end of this round. Get clear.',
-    'Vera has a raider in her sights down the car.'];
-  if (shot === 'cut') {
-    const rearSpots = [[0, 1], [1, 2], [2, 3]];
-    foes.slice(0, 3).forEach((f, i) => { f.x = rearSpots[i][0]; f.y = rearSpots[i][1]; });
-    const ike = s.units.find(u => u.kind === 'brakeman');
-    selected = ike;
-    doAbility(s, ike);
-    hover = { x: 4, y: 2 };
-  }
-} else if (shot === 'victory') {
-  s = createGame(0, seed, 'normal');
-  s.round = s.map.station; s.kills = 11; s.fell = 4; s.engineHp = 13;
-  endRound(s);
-  selected = alive(s, 'crew')[0];
-} else if (shot === 'help') {
+function undoMove() {
+  if (!undoState || busy) return;
+  const { unit, x, y } = undoState;
+  unit.x = x; unit.y = y; unit.movedTiles = 0;
+  undoState = null;
+  refreshOverlays();
   render();
-  showHelp();
 }
-render();
+
+function endTurn() {
+  if (busy || game.over || game.phase !== 'player') return;
+  busy = true;
+  selected = null;
+  refreshOverlays();
+  render();
+  setTimeout(() => {
+    const events = endPlayerPhase(game);
+    playEvents(events);
+    busy = false;
+    if (!game.over) {
+      sfx.turn();
+      const first = alive(game, 'hero').find(u => !u.acted);
+      select(first || null);
+    } else {
+      render();
+    }
+  }, 450);
+}
+
+$('btn-end').addEventListener('click', endTurn);
+$('btn-undo').addEventListener('click', undoMove);
+$('btn-wait').addEventListener('click', () => {
+  if (selected && !selected.acted) {
+    selected.acted = true;
+    game.log.unshift(`${selected.name} holds position.`);
+    afterAction(selected);
+  }
+});
+$('btn-sound').addEventListener('click', () => {
+  setSound(!soundOn());
+  $('btn-sound').textContent = soundOn() ? 'SOUND ON' : 'SOUND OFF';
+});
+$('btn-difficulty').addEventListener('click', () => {
+  const next = game.difficulty === 'normal' ? 'hard' : 'normal';
+  startGame(game.mapIndex, next);
+});
+$('btn-help').addEventListener('click', showHelp);
+$('btn-maps').addEventListener('click', showMaps);
+
+function startGame(mapIndex, difficulty) {
+  game = newGame(mapIndex, difficulty);
+  selected = null;
+  undoState = null;
+  floaters = [];
+  busy = false;
+  hideOverlay();
+  $('btn-difficulty').textContent = difficulty.toUpperCase();
+  select(alive(game, 'hero')[0]);
+}
+
+function showOverlay(title, bodyHtml, buttons) {
+  $('overlay-title').textContent = title;
+  $('overlay-body').innerHTML = bodyHtml;
+  const row = $('overlay-btns');
+  row.innerHTML = '';
+  for (const b of buttons) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.textContent = b.label;
+    if (b.secondary) btn.className = 'secondary';
+    btn.addEventListener('click', b.onClick);
+    row.appendChild(btn);
+  }
+  $('overlay').hidden = false;
+}
+function hideOverlay() { $('overlay').hidden = true; }
+
+function showHelp() {
+  showOverlay('How to play', `
+    <ol>
+      <li><b>Select a hero</b> (blue ring). Blue tiles are where they can move; the red wash is every tile they could strike after moving.</li>
+      <li><b>Move, then strike.</b> Click a blue tile, then click a foe in weapon range. The forecast is exact: damage, counter, and whether it kills. There are no dice in Thornvale.</li>
+      <li><b>Terrain decides fights.</b> Forest and fort soak damage, the river funnels everyone to the bridge, and Wren shoots one tile farther from a hill.</li>
+      <li><b>Combine the company.</b> Bram's shieldwall protects neighbours, Tomas charges for +3, Odile's ember ignores cover, and Sister May mends 9 HP instead of attacking.</li>
+      <li><b>End turn</b> when every hero has acted. Raiders then move and strike with the same exact math you see.</li>
+    </ol>
+    <p>Keyboard: arrows move the cursor, Enter confirms, Tab cycles heroes, U undoes a move, E ends the turn.</p>`,
+    [{ label: 'Back to the battle', onClick: hideOverlay }]);
+}
+
+function showMaps() {
+  showOverlay('Choose a map', `
+    <p>Three battles, one company. Win by routing the raiders or seizing the fort before the turn limit. Grade S needs a fast win with everyone standing.</p>`,
+    MAPS.map((m, i) => ({
+      label: m.name,
+      secondary: i !== game.mapIndex,
+      onClick: () => startGame(i, game.difficulty),
+    })).concat([{ label: 'Cancel', secondary: true, onClick: hideOverlay }]));
+}
+
+function showEndOverlay() {
+  const survivors = alive(game, 'hero').length;
+  const nextMap = game.mapIndex + 1;
+  const buttons = [];
+  if (game.won && nextMap < MAPS.length) {
+    buttons.push({ label: `Next: ${MAPS[nextMap].name}`, onClick: () => startGame(nextMap, game.difficulty) });
+  }
+  buttons.push({ label: 'Play this map again', secondary: buttons.length > 0, onClick: () => startGame(game.mapIndex, game.difficulty) });
+  buttons.push({ label: 'All maps', secondary: true, onClick: showMaps });
+  showOverlay(game.won ? 'Victory' : 'Defeat', `
+    <p>${game.log[0]}</p>
+    <p>Turn ${game.turn} of ${game.map.turnLimit} · ${survivors} of 5 heroes standing · ${alive(game, 'foe').length} raiders left.</p>`,
+    buttons);
+}
+
+// --- Rendering the side panel ---
+
+function draw() {
+  drawBoard(ctx, game, {
+    selected, moveTiles, threat,
+    path: hoverPath, cursor: hover, floaters,
+  });
+}
+
+function statBox(value, label) {
+  return `<div class="stat"><b>${value}</b><span>${label}</span></div>`;
+}
+
+function renderPanel() {
+  $('mapname').textContent = game.map.name;
+  $('turnline').textContent = game.over
+    ? (game.won ? 'Victory' : 'Defeat')
+    : `Turn ${game.turn} of ${game.map.turnLimit} · ${game.phase === 'player' ? 'Your phase' : 'Raiders moving…'}`;
+  $('objective').textContent = game.map.objective;
+
+  // Turn order strip
+  const strip = $('orderstrip');
+  const order = [...alive(game, 'hero'), ...alive(game, 'foe')];
+  strip.innerHTML = '<span class="order-label">TURN ORDER</span>' + order.map(u =>
+    `<span class="chip ${u.side}${u.acted ? ' acted' : ''}${selected && u.id === selected.id ? ' selected' : ''}">` +
+    `<i class="dot"></i>${u.name} <span class="chip-hp">${u.hp} HP</span></span>`).join('');
+
+  // Unit card: selected hero, else hovered unit, else prompt.
+  const focus = selected || (hover ? unitAt(game, hover.x, hover.y) : null);
+  if (focus) {
+    const c = CLASSES[focus.cls];
+    const [lo, hi] = rangeOf(game, focus);
+    const terrain = TERRAIN[tileAt(game, focus.x, focus.y)];
+    $('unit-name').textContent = `${focus.name} · ${c.name}`;
+    $('unit-sub').textContent =
+      `${focus.side === 'hero' ? 'Your company' : 'Raider'} · ${c.weapon} · standing on ${terrain.name.toLowerCase()}` +
+      (focus.acted && focus.side === 'hero' ? ' · already acted' : '');
+    $('unit-stats').innerHTML =
+      statBox(`${focus.hp}/${focus.maxHp}`, 'HP') +
+      statBox(focus.atk, 'Attack') +
+      statBox(focus.def, 'Defence') +
+      statBox(focus.move, 'Move') +
+      statBox(lo === hi ? lo : `${lo}–${hi}`, 'Range');
+    const colon = c.skill.indexOf(':');
+    $('unit-skill').innerHTML = colon > 0
+      ? `<b>${c.skill.slice(0, colon)}:</b>${c.skill.slice(colon + 1)}`
+      : `<b>Skill:</b> ${c.skill}`;
+  } else {
+    $('unit-name').textContent = 'Select a hero';
+    $('unit-sub').textContent = 'Blue rings are yours. Red rings are raiders.';
+    $('unit-stats').innerHTML = '';
+    $('unit-skill').textContent = '';
+  }
+
+  // Forecast for the hovered foe / ally.
+  const fc = $('forecast');
+  let shown = false;
+  if (selected && !selected.acted && hover) {
+    const target = unitAt(game, hover.x, hover.y);
+    if (target && target.side === 'foe' && targetsInRange(selected).includes(target)) {
+      const f = forecast(game, selected, target);
+      const terrainNote = f.terrainDef > 0
+        ? ` ${TERRAIN[tileAt(game, target.x, target.y)].name} soaks ${f.terrainDef}.`
+        : (selected.cls === 'mage' ? ' Ember ignores cover.' : '');
+      $('forecast-body').innerHTML =
+        `<span class="big">${selected.name} → ${target.name}: ${f.dmg} damage</span>` +
+        (f.kills ? ' <span class="kill">— it kills.</span>' : ` (${target.hp} → ${target.hp - f.dmg} HP).`) +
+        `<br>${f.charge ? 'Charge bonus +3. ' : ''}${terrainNote}` +
+        (f.counter > 0
+          ? `<br><span class="counter">${target.name} counters for ${f.counter}.</span>`
+          : '<br><span class="safe">No counter — out of their reach.</span>');
+      shown = true;
+    } else if (target && healTargets(selected).includes(target)) {
+      $('forecast-body').innerHTML =
+        `<span class="big">${selected.name} mends ${target.name}: +${Math.min(9, target.maxHp - target.hp)} HP</span>` +
+        `<br><span class="safe">${target.hp} → ${Math.min(target.maxHp, target.hp + 9)} HP.</span>`;
+      shown = true;
+    } else if (target && target.side === 'foe') {
+      const [lo, hi] = rangeOf(game, selected);
+      $('forecast-body').innerHTML =
+        `<span class="big">${target.name} is out of reach</span><br>` +
+        `${selected.name} strikes at range ${lo === hi ? lo : lo + '–' + hi}; move closer (blue tiles) or pick another target.`;
+      shown = true;
+    }
+  }
+  fc.hidden = !shown;
+
+  $('btn-wait').disabled = !(selected && !selected.acted && !busy && !game.over);
+  $('btn-undo').disabled = !undoState || busy;
+  $('btn-end').disabled = busy || game.over || game.phase !== 'player';
+  $('log').innerHTML = game.log.slice(0, 4).map(l => `<div>${l}</div>`).join('');
+
+  const banner = $('banner');
+  if (game.over) {
+    banner.hidden = false;
+    banner.innerHTML =
+      `<div class="banner-title">${game.won ? 'VICTORY' : 'DEFEAT'}</div>` +
+      `<div class="banner-grade">${game.grade}</div>` +
+      `<div class="banner-sub">${game.log[0]}</div>`;
+  } else {
+    banner.hidden = true;
+  }
+}
+
+let endShown = false;
+function render() {
+  draw();
+  renderPanel();
+  if (game.over && !endShown) {
+    endShown = true;
+    if (game.won) sfx.win(); else sfx.lose();
+    setTimeout(showEndOverlay, 900);
+  }
+  if (!game.over) endShown = false;
+}
+
+// --- Screenshot states: real game states, arranged for the camera. ---
+
+function place(cls, x, y, hp) {
+  const u = game.units.find(v => v.cls === cls && v.hp > 0 && !v.placed);
+  u.x = x; u.y = y; u.placed = true;
+  if (hp) u.hp = hp;
+  return u;
+}
+
+function setupShot(name) {
+  if (name === 'cover') {
+    game = newGame(0, 'normal');
+    game.turn = 4;
+    place('knight', 7, 4);            // holding the bridge
+    place('rider', 6, 3);
+    const wren = place('archer', 4, 1); // on the hill: range 2-4
+    place('mage', 5, 5);
+    place('cleric', 5, 6, 13);
+    place('raider', 8, 3);
+    place('raider', 8, 5, 11);
+    place('bowman', 7, 2);
+    place('wolf', 9, 6, 9);
+    place('hexer', 10, 6);
+    place('brute', 10, 4);
+    game.log = [
+      'Bram holds the bridge. Wren takes the hill — longbow range 2–4.',
+      'Tomas charges the wolf for 11. Wolf at 9 HP.',
+      'Odile burns the raider in the forest; ember ignores cover.',
+    ];
+    selected = wren;
+    hover = { x: 7, y: 2 }; // forecast Wren -> Bowman
+    refreshOverlays();
+    updateHoverPath();
+    render();
+  } else if (name === 'terrain') {
+    game = newGame(1, 'normal');
+    game.turn = 6;
+    place('knight', 5, 4);
+    place('archer', 4, 2);
+    const odile = place('mage', 6, 5);
+    place('cleric', 5, 6, 10);
+    place('rider', 7, 7);
+    place('wolf', 8, 6, 7);
+    place('wolf', 9, 1);
+    place('raider', 8, 3);
+    place('raider', 9, 5, 12);
+    place('bowman', 10, 2);
+    place('hexer', 10, 6);
+    place('brute', 7, 4, 24); // in the pines: +2 cover Odile ignores
+    game.log = [
+      'The brute trusts the pines for +2 defence. Odile does not care.',
+      'Sister May mends Bram for 9 HP.',
+      'Wolves circle for whoever strays from the shieldwall.',
+    ];
+    selected = odile;
+    hover = { x: 7, y: 4 };
+    refreshOverlays();
+    render();
+  } else if (name === 'victory') {
+    game = newGame(0, 'normal');
+    game.turn = 9;
+    place('knight', 10, 4, 19); // seized the fort
+    place('archer', 8, 2, 15);
+    place('mage', 8, 5, 13);
+    place('cleric', 9, 6, 16);
+    place('rider', 9, 3, 14);
+    for (const u of game.units) if (u.side === 'foe') u.hp = 0;
+    game.over = true;
+    game.won = true;
+    game.grade = 'S';
+    game.log = ['The fort is seized. Grade S — 5 of 5 heroes standing, turn 9.'];
+    selected = null;
+    refreshOverlays();
+    endShown = true; // banner only; no overlay in the shot
+    render();
+  } else if (name === 'help') {
+    game = newGame(2, 'normal');
+    game.turn = 3;
+    place('knight', 4, 4);
+    place('archer', 3, 3);
+    place('mage', 3, 5);
+    place('cleric', 4, 6);
+    place('rider', 5, 3);
+    selected = game.units.find(u => u.cls === 'knight');
+    refreshOverlays();
+    render();
+    showHelp();
+  }
+}
+
+const params = new URLSearchParams(location.search);
+const shot = params.get('shot');
+if (shot) setupShot(shot);
+else select(alive(game, 'hero')[0]);

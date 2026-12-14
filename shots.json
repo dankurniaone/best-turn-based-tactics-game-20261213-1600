@@ -1,1 +1,1 @@
-[{"name":"1-cover.jpg","query":"?shot=cover&seed=7"},{"name":"2-cut.jpg","query":"?shot=cut&seed=7"},{"name":"3-victory.jpg","query":"?shot=victory&seed=20261214"},{"name":"4-help.jpg","query":"?shot=help&seed=11"}]
+[{"name":"1-cover.jpg","query":"?shot=cover"},{"name":"2-terrain.jpg","query":"?shot=terrain"},{"name":"3-victory.jpg","query":"?shot=victory"},{"name":"4-help.jpg","query":"?shot=help"}]
