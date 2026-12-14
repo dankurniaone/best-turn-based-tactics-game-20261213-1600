@@ -1,482 +1,304 @@
-// Bellwarden rules: telegraphed enemy attacks, push and pull, buildings,
-// a rising tide. Pure logic, no DOM, so selftest.js can play whole games.
-import { GRID_H, GRID_W, KINDS, MAPS, TERRAIN, WARDENS } from './data.js';
+// Night Freight engine. Pure logic, no DOM, shared by browser and self-test.
+// A night train runs right. Raiders board from the rear. Every third round
+// the rearmost car tears loose and falls, taking whatever stands on it.
+// The Brakeman can cut a car early. Keep the engine alive to the station.
 
-export const key = (x, y) => `${x},${y}`;
-export const inGrid = (x, y) => x >= 0 && y >= 0 && x < GRID_W && y < GRID_H;
-export const manhattan = (ax, ay, bx, by) => Math.abs(ax - bx) + Math.abs(ay - by);
-const DIRS = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+export const W = 15;
+export const H = 5;
+export const SEG = 3; // columns per car
 
-function nextRand(state) {
-  state.rng = (state.rng + 0x6d2b79f5) >>> 0;
-  let t = state.rng;
-  t = Math.imul(t ^ (t >>> 15), t | 1);
-  t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-}
+export const CREW = [
+  { kind: 'conductor', name: 'Mara', title: 'Conductor', hp: 9, move: 4, range: 3, dmg: 3, weapon: 'Service pistol', ability: 'Rally', abilityText: 'Heal an ally in range 3 for 4.', color: '#ffd166', glyph: 'M' },
+  { kind: 'brakeman', name: 'Ike', title: 'Brakeman', hp: 12, move: 4, range: 1, dmg: 4, weapon: 'Coupling wrench', ability: 'Cut Car', abilityText: 'Sever the rearmost car now. Everything on it falls. 2 charges.', color: '#ef8354', glyph: 'I' },
+  { kind: 'sharpshooter', name: 'Vera', title: 'Sharpshooter', hp: 7, move: 3, range: 5, dmg: 4, weapon: 'Long rifle', ability: 'Piercing Line', abilityText: 'Shoot every raider in her row within 6 for 3.', color: '#8ecae6', glyph: 'V' },
+  { kind: 'stoker', name: 'Bo', title: 'Stoker', hp: 10, move: 4, range: 1, dmg: 3, weapon: 'Coal shovel', ability: 'Stoke', abilityText: 'Repair the engine for 4 and burn adjacent raiders for 2.', color: '#e07a5f', glyph: 'B' },
+];
+
+export const FOES = {
+  raider: { title: 'Raider', hp: 6, move: 4, range: 1, dmg: 2, weapon: 'Hook knife', color: '#c94f6d', glyph: 'R' },
+  gunman: { title: 'Gunman', hp: 5, move: 3, range: 3, dmg: 2, weapon: 'Carbine', color: '#9d4edd', glyph: 'G' },
+  sapper: { title: 'Sapper', hp: 6, move: 5, range: 1, dmg: 3, weapon: 'Powder charge', color: '#f4845f', glyph: 'S' },
+  brute: { title: 'Brute', hp: 14, move: 3, range: 1, dmg: 4, weapon: 'Sledge', color: '#8d0801', glyph: 'X' },
+};
+
+export const MAPS = [
+  {
+    name: 'Salt Flat Run', station: 10, engineHp: 18,
+    crates: [[1, 1], [2, 3], [4, 2], [6, 0], [7, 4], [9, 2], [10, 0]],
+    lanterns: [[5, 2], [8, 2], [11, 2]],
+    waves: { 1: ['raider', 'raider', 'gunman'], 3: ['raider', 'sapper', 'gunman'], 5: ['brute', 'raider', 'raider'], 7: ['sapper', 'gunman', 'raider', 'raider'] },
+  },
+  {
+    name: 'Canyon Trestle', station: 11, engineHp: 20,
+    crates: [[0, 2], [2, 0], [3, 4], [5, 1], [6, 3], [8, 2], [10, 4], [11, 0]],
+    lanterns: [[4, 2], [7, 2], [10, 2]],
+    waves: { 1: ['raider', 'gunman', 'gunman'], 3: ['sapper', 'raider', 'raider'], 5: ['brute', 'gunman', 'sapper'], 7: ['raider', 'raider', 'gunman', 'sapper'], 9: ['brute', 'raider'] },
+  },
+  {
+    name: 'The Long Grade', station: 12, engineHp: 22,
+    crates: [[1, 0], [1, 4], [3, 2], [5, 0], [6, 4], [8, 1], [9, 3], [11, 2]],
+    lanterns: [[2, 2], [6, 2], [9, 2], [11, 4]],
+    waves: { 1: ['raider', 'raider', 'sapper'], 3: ['gunman', 'gunman', 'raider'], 5: ['brute', 'sapper', 'raider'], 7: ['sapper', 'sapper', 'gunman', 'raider'], 9: ['brute', 'brute', 'gunman'] },
+  },
+];
 
 let nextId = 1;
-function makeUnit(kind, name, x, y, difficulty) {
-  const k = KINDS[kind];
-  const hard = difficulty === 'hard' && k.side === 'enemy';
-  const hp = k.hp + (hard ? 4 : 0);
-  return {
-    id: nextId++, kind, name, side: k.side, x, y, w: k.w || 1, h: k.h || 1,
-    hp, max: hp, move: k.move, min: k.min, maxRange: k.max, dmg: k.dmg + (hard ? 1 : 0),
-    push: k.push, splash: Boolean(k.splash), healer: Boolean(k.healer), boss: Boolean(k.boss),
-    alive: true, moved: false, acted: false, shield: 0, cooldown: 0,
-  };
+function rng(seed) {
+  let s = seed >>> 0 || 1;
+  return () => ((s = (s * 1664525 + 1013904223) >>> 0) / 4294967296);
 }
+export const key = (x, y) => x + ',' + y;
+export const dist = (a, b) => Math.abs(a.x - b.x) + Math.abs(a.y - b.y);
 
-export function createBattle(mapIndex, seed = 7, difficulty = 'normal') {
-  nextId = 1;
-  const map = MAPS[mapIndex];
+export function createGame(mapIndex = 0, seed = 7, difficulty = 'normal') {
+  const map = MAPS[mapIndex % MAPS.length];
+  const hard = difficulty === 'hard';
   const state = {
-    mapIndex, map, difficulty, rng: seed >>> 0, round: 1, phase: 'player',
-    over: false, winner: null, units: [], buildings: new Map(), terrain: [],
-    telegraphs: [], log: [], tide: 0,
-    stats: { dealt: 0, taken: 0, pushes: 0, drowned: 0, buildingsLost: 0, healed: 0 },
+    mapIndex, map, seed, difficulty, round: 1, over: false, winner: null,
+    engineHp: map.engineHp, engineMax: map.engineHp,
+    rearCol: 0, cutCharges: 2, cargoLost: 0, kills: 0, fell: 0,
+    units: [], crates: new Map(), lanterns: new Set(map.lanterns.map(([x, y]) => key(x, y))),
+    log: [], banner: null, fx: null, rand: rng(seed * 7919 + mapIndex * 104729),
   };
-  for (let y = 0; y < GRID_H; y++) {
-    state.terrain.push([]);
-    for (let x = 0; x < GRID_W; x++) {
-      const ch = map.rows[y][x];
-      state.terrain[y].push(ch === '#' ? '.' : ch);
-      if (ch === '#') {
-        state.buildings.set(key(x, y), {
-          x, y, hp: map.buildingHp, max: map.buildingHp,
-          name: ['Customs House', 'Net Loft', 'Bell Tower', 'Cannery', 'Sailmaker', 'Harbor Office'][(x + y * 3) % 6],
-        });
-      }
-    }
-  }
-  WARDENS.forEach((w, i) => state.units.push(makeUnit(w.kind, w.name, map.wardens[i][0], map.wardens[i][1], difficulty)));
-  for (const [kind, name, x, y] of map.foes) {
-    const u = makeUnit(kind, name, x, y, difficulty);
-    if (u.boss && map.bossHp) { u.hp = map.bossHp; u.max = map.bossHp; }
-    state.units.push(u);
-  }
-  state.log.push(`${map.name}. Red tiles are where the harbor will be hit.`);
-  state.log.push('Move a warden, shove a foe, or step out of the red. Then end the round.');
-  planTelegraphs(state);
+  for (const [x, y] of map.crates) state.crates.set(key(x, y), { x, y, hp: 5 });
+  const starts = [[11, 2], [10, 1], [11, 4], [10, 3]];
+  CREW.forEach((c, i) => state.units.push(makeUnit(state, 'crew', c, starts[i][0], starts[i][1])));
+  spawnWave(state, 1);
+  log(state, `Night Freight rolls into the ${map.name}. Station in ${map.station} rounds.`);
+  log(state, 'The rear car tears loose at the end of round 3. Watch the red hatch.');
   return state;
 }
 
-export const terrainAt = (state, x, y) => TERRAIN[state.terrain[y][x]];
-export const buildingAt = (state, x, y) => state.buildings.get(key(x, y)) || null;
-export function tilesOf(u) {
-  const out = [];
-  for (let dy = 0; dy < u.h; dy++) for (let dx = 0; dx < u.w; dx++) out.push({ x: u.x + dx, y: u.y + dy });
-  return out;
-}
-export function unitAt(state, x, y, exceptId = -1) {
-  return state.units.find((u) => u.alive && u.id !== exceptId &&
-    x >= u.x && x < u.x + u.w && y >= u.y && y < u.y + u.h) || null;
-}
-export const integrity = (state) => [...state.buildings.values()].reduce((s, b) => s + Math.max(0, b.hp), 0);
-export const integrityMax = (state) => [...state.buildings.values()].reduce((s, b) => s + b.max, 0);
-export const wardens = (state) => state.units.filter((u) => u.side === 'player');
-export const foes = (state) => state.units.filter((u) => u.side === 'enemy' && u.alive);
-export const boss = (state) => state.units.find((u) => u.boss);
-
-function passable(state, unit, x, y) {
-  if (!inGrid(x, y) || buildingAt(state, x, y)) return false;
-  if (terrainAt(state, x, y).water && unit.side === 'player') return false;
-  return !unitAt(state, x, y, unit.id);
-}
-
-// Breadth-first move range with paths, for the overlay and the autopilot.
-export function reachableTiles(state, unit) {
-  const seen = new Map([[key(unit.x, unit.y), { x: unit.x, y: unit.y, cost: 0, path: [] }]]);
-  let frontier = [{ x: unit.x, y: unit.y, cost: 0, path: [] }];
-  while (frontier.length) {
-    const next = [];
-    for (const cur of frontier) {
-      if (cur.cost >= unit.move) continue;
-      for (const [dx, dy] of DIRS) {
-        const nx = cur.x + dx, ny = cur.y + dy;
-        if (seen.has(key(nx, ny))) continue;
-        let ok = true;
-        for (let oy = 0; oy < unit.h && ok; oy++) for (let ox = 0; ox < unit.w && ok; ox++) {
-          ok = passable(state, unit, nx + ox, ny + oy) ||
-            (nx + ox >= unit.x && nx + ox < unit.x + unit.w && ny + oy >= unit.y && ny + oy < unit.y + unit.h);
-        }
-        if (!ok) continue;
-        const node = { x: nx, y: ny, cost: cur.cost + 1, path: [...cur.path, { x: nx, y: ny }] };
-        seen.set(key(nx, ny), node);
-        next.push(node);
-      }
-    }
-    frontier = next;
-  }
-  return seen;
-}
-
-export function moveUnit(state, unit, x, y) {
-  unit.x = x; unit.y = y; unit.moved = true;
-  return [{ type: 'move', x, y, text: '' }];
-}
-
-function rangeBonus(state, unit) {
-  return unit.maxRange > 1 && tilesOf(unit).some((t) => terrainAt(state, t.x, t.y).pier) ? 1 : 0;
-}
-export function distToUnit(fromX, fromY, target) {
-  return Math.min(...tilesOf(target).map((t) => manhattan(fromX, fromY, t.x, t.y)));
-}
-export function targetsFrom(state, unit, fromX = unit.x, fromY = unit.y) {
-  const max = unit.maxRange + rangeBonus(state, unit);
-  return foes(state).filter((f) => {
-    const d = distToUnit(fromX, fromY, f);
-    return d >= unit.min && d <= max;
-  });
-}
-export function healTargetsFrom(state, unit) {
-  if (!unit.healer) return [];
-  return wardens(state).filter((w) => w.alive && w.id !== unit.id && w.hp < w.max &&
-    distToUnit(unit.x, unit.y, w) <= unit.maxRange);
-}
-
-function pushDirection(attacker, target) {
-  const cx = target.x + (target.w - 1) / 2 - (attacker.x + (attacker.w - 1) / 2);
-  const cy = target.y + (target.h - 1) / 2 - (attacker.y + (attacker.h - 1) / 2);
-  return Math.abs(cx) >= Math.abs(cy) ? [Math.sign(cx) || 1, 0] : [0, Math.sign(cy) || 1];
-}
-
-// Where a shove ends, and what it costs. Forecast and resolution share this,
-// so the preview can never lie.
-export function simulatePush(state, unit, dx, dy, steps) {
-  let { x, y } = unit;
-  let collision = 0, water = 0, hitBuilding = null, hitUnit = null, movedTiles = 0;
-  for (let s = 0; s < Math.abs(steps); s++) {
-    const nx = x + dx, ny = y + dy;
-    let blocked = null;
-    for (let oy = 0; oy < unit.h && !blocked; oy++) for (let ox = 0; ox < unit.w && !blocked; ox++) {
-      const tx = nx + ox, ty = ny + oy;
-      if (!inGrid(tx, ty)) blocked = { edge: true };
-      else if (buildingAt(state, tx, ty)) blocked = { building: buildingAt(state, tx, ty) };
-      else {
-        const other = unitAt(state, tx, ty, unit.id);
-        if (other && !(tx >= x && tx < x + unit.w && ty >= y && ty < y + unit.h)) blocked = { unit: other };
-      }
-    }
-    if (blocked) {
-      collision = 2;
-      hitBuilding = blocked.building || null;
-      hitUnit = blocked.unit || null;
-      break;
-    }
-    x = nx; y = ny; movedTiles++;
-    if (tilesOf({ ...unit, x, y }).some((t) => terrainAt(state, t.x, t.y).water)) { water = 3; break; }
-  }
-  return { x, y, movedTiles, collision, water, hitBuilding, hitUnit };
-}
-
-function applyDamage(state, unit, raw, events, source) {
-  if (!unit.alive || raw <= 0) return 0;
-  const cover = tilesOf(unit).some((t) => terrainAt(state, t.x, t.y).cover) ? 1 : 0;
-  let dmg = Math.max(1, raw - cover);
-  if (unit.shield > 0) {
-    const absorbed = Math.min(unit.shield, dmg);
-    unit.shield -= absorbed; dmg -= absorbed;
-    if (absorbed) events.push({ type: 'shield', x: unit.x, y: unit.y, text: `-${absorbed} shield` });
-  }
-  unit.hp -= dmg;
-  if (unit.side === 'enemy') state.stats.dealt += dmg; else state.stats.taken += dmg;
-  events.push({ type: dmg >= 4 ? 'crit' : 'hit', x: unit.x, y: unit.y, text: `-${dmg}` });
-  if (cover && raw > dmg) state.log.push(`${unit.name} takes ${dmg}. Rubble cover ate the rest.`);
-  if (unit.hp <= 0) {
-    unit.hp = 0; unit.alive = false;
-    events.push({ type: 'death', x: unit.x, y: unit.y, text: unit.boss ? 'DOWN' : 'sunk' });
-    state.log.push(unit.boss ? `${unit.name} rolls over and sinks. The bell rings itself.` : `${unit.name} goes under.`);
-    state.telegraphs = state.telegraphs.filter((t) => t.unitId !== unit.id);
-  } else if (source) {
-    state.log.push(`${source} hits ${unit.name} for ${dmg}.`);
-  }
-  return dmg;
-}
-
-function damageBuilding(state, building, dmg, events) {
-  if (!building || building.hp <= 0) return;
-  building.hp -= dmg;
-  events.push({ type: 'building', x: building.x, y: building.y, text: `-${dmg}` });
-  if (building.hp <= 0) {
-    building.hp = 0;
-    state.buildings.delete(key(building.x, building.y));
-    state.terrain[building.y][building.x] = 'r';
-    state.stats.buildingsLost++;
-    state.log.push(`The ${building.name} comes down. Rubble is all that is left.`);
-  } else {
-    state.log.push(`The ${building.name} cracks for ${dmg}.`);
-  }
-}
-
-function resolvePush(state, attacker, target, steps, events) {
-  if (!steps || !target.alive) return;
-  let [dx, dy] = pushDirection(attacker, target);
-  if (steps < 0) { dx = -dx; dy = -dy; }
-  const sim = simulatePush(state, target, dx, dy, steps);
-  if (sim.movedTiles) {
-    target.x = sim.x; target.y = sim.y;
-    state.stats.pushes++;
-    state.log.push(`${target.name} is ${steps > 0 ? 'shoved' : 'dragged'} ${sim.movedTiles} tile${sim.movedTiles > 1 ? 's' : ''}.`);
-  }
-  if (sim.water) {
-    state.stats.drowned++;
-    events.push({ type: 'splash', x: target.x, y: target.y, text: 'SPLASH' });
-    state.log.push(`${target.name} hits the harbor water.`);
-    applyDamage(state, target, sim.water, events);
-  }
-  if (sim.collision) {
-    state.log.push(`${target.name} slams into ${sim.hitBuilding ? `the ${sim.hitBuilding.name}` : sim.hitUnit ? sim.hitUnit.name : 'the harbor wall'}.`);
-    applyDamage(state, target, sim.collision, events);
-    if (sim.hitBuilding) damageBuilding(state, sim.hitBuilding, sim.collision, events);
-    if (sim.hitUnit) applyDamage(state, sim.hitUnit, 1, events);
-  }
-}
-
-export function forecastAttack(state, attacker, target) {
-  let [dx, dy] = pushDirection(attacker, target);
-  if (attacker.push < 0) { dx = -dx; dy = -dy; }
-  const sim = attacker.push ? simulatePush(state, target, dx, dy, attacker.push) : null;
-  const cover = tilesOf(target).some((t) => terrainAt(state, t.x, t.y).cover) ? 1 : 0;
-  const direct = Math.max(1, attacker.dmg - cover);
-  const extra = sim ? sim.collision + sim.water : 0;
-  const inRed = sim && state.telegraphs.some((t) => t.tiles.some((tile) =>
-    tile.x >= sim.x && tile.x < sim.x + target.w && tile.y >= sim.y && tile.y < sim.y + target.h));
+function makeUnit(state, side, def, x, y) {
   return {
-    direct, extra, total: direct + extra, cover, sim, inRed: Boolean(inRed),
-    kills: direct + extra >= target.hp + target.shield,
-    pushText: !attacker.push ? 'No shove'
-      : sim.movedTiles === 0 ? 'Blocked at once: +2 collision'
-      : `${attacker.push > 0 ? 'Shoves' : 'Drags'} ${sim.movedTiles} tile${sim.movedTiles > 1 ? 's' : ''}` +
-        (sim.water ? ', into the water: +3' : '') + (sim.collision ? ', then a slam: +2' : ''),
+    id: nextId++, side, kind: def.kind || def.title.toLowerCase(), name: def.name || def.title,
+    title: def.title, x, y, hp: def.hp, maxHp: def.hp, move: def.move, range: def.range,
+    dmg: def.dmg, weapon: def.weapon, ability: def.ability || null, abilityText: def.abilityText || '',
+    color: def.color, glyph: def.glyph, moved: false, acted: false, cd: 0, alive: true,
   };
 }
+export function log(state, text) { state.log.push(text); if (state.log.length > 60) state.log.shift(); }
+export const alive = (s, side) => s.units.filter(u => u.alive && (!side || u.side === side));
+export const unitAt = (s, x, y) => s.units.find(u => u.alive && u.x === x && u.y === y);
+export const inTrain = (s, x, y) => x >= s.rearCol && x < W && y >= 0 && y < H;
+export const isEngine = (x) => x >= 12;
+export function detachRound(state) { return state.round % 3 === 0; }
+export function rearSegment(state) { return [state.rearCol, state.rearCol + SEG - 1]; }
 
-export function resolveAttack(state, attacker, target) {
-  const events = [];
-  attacker.acted = true;
-  const splashTiles = attacker.splash
-    ? DIRS.map(([dx, dy]) => ({ x: target.x + dx, y: target.y + dy })) : [];
-  applyDamage(state, target, attacker.dmg, events, attacker.name);
-  for (const tile of splashTiles) {
-    const other = unitAt(state, tile.x, tile.y, target.id);
-    if (other && other.side === 'enemy') applyDamage(state, other, 1, events);
-    const b = buildingAt(state, tile.x, tile.y);
-    if (b) damageBuilding(state, b, 1, events);
-  }
-  if (target.alive) resolvePush(state, attacker, target, attacker.push, events);
-  checkEnd(state);
-  return events;
+function spawnWave(state, round) {
+  const wave = state.map.waves[round];
+  if (!wave) return;
+  const spots = [];
+  for (let x = state.rearCol; x < Math.min(state.rearCol + 6, 12); x++)
+    for (let y = 0; y < H; y++)
+      if (!unitAt(state, x, y) && !state.crates.has(key(x, y))) spots.push([x, y]);
+  spots.sort((a, b) => a[0] - b[0] || Math.abs(a[1] - 2) - Math.abs(b[1] - 2));
+  wave.forEach((kind, i) => {
+    const spot = spots[(i * 3 + Math.floor(state.rand() * 2)) % spots.length] || [state.rearCol, i % H];
+    const def = { ...FOES[kind], kind };
+    if (state.difficulty === 'hard') { def.hp += 2; def.dmg += 1; }
+    const u = makeUnit(state, 'foe', def, spot[0], spot[1]);
+    state.units.push(u);
+  });
+  if (round > 1) log(state, `Hooks clatter on the rear cars. ${wave.length} more raiders board.`);
 }
 
-export function resolveHeal(state, healer, target) {
-  healer.acted = true;
-  const amount = Math.min(3, target.max - target.hp);
-  target.hp += amount;
-  state.stats.healed += amount;
-  state.log.push(`${healer.name} mends ${target.name} for ${amount}.`);
-  return [{ type: 'heal', x: target.x, y: target.y, text: `+${amount}` }];
-}
-
-export function abilityTiles(state, unit, tx, ty) {
-  if (unit.kind === 'bulwark' || unit.kind === 'tidecaller') {
-    const seen = new Set(); const out = [];
-    for (const t of tilesOf(unit)) for (const [dx, dy] of DIRS) {
-      const x = t.x + dx, y = t.y + dy;
-      if (inGrid(x, y) && !seen.has(key(x, y))) { seen.add(key(x, y)); out.push({ x, y }); }
-    }
-    return out;
-  }
-  if (unit.kind === 'lancer') {
-    const dx = Math.sign(tx - unit.x), dy = Math.sign(ty - unit.y);
-    if (!dx && !dy) return [];
-    const out = [];
-    for (let i = 1; i <= 4; i++) {
-      const x = unit.x + dx * i, y = unit.y + dy * i;
-      if (!inGrid(x, y)) break;
-      out.push({ x, y });
-      if (buildingAt(state, x, y)) break;
-    }
-    return out;
-  }
+export function legalMoves(state, unit) {
+  if (!unit.alive || unit.moved || state.over) return [];
+  const seen = new Map([[key(unit.x, unit.y), 0]]);
+  const queue = [[unit.x, unit.y, 0]];
   const out = [];
-  for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
-    if (inGrid(tx + dx, ty + dy)) out.push({ x: tx + dx, y: ty + dy });
+  while (queue.length) {
+    const [x, y, d] = queue.shift();
+    if (d === unit.move) continue;
+    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const nx = x + dx, ny = y + dy, k = key(nx, ny);
+      if (!inTrain(state, nx, ny) || isEngine(nx) || seen.has(k)) continue;
+      if (state.crates.has(k) || unitAt(state, nx, ny)) continue;
+      seen.set(k, d + 1); queue.push([nx, ny, d + 1]); out.push({ x: nx, y: ny, cost: d + 1 });
+    }
   }
   return out;
 }
 
-export function resolveAbility(state, unit, tx, ty) {
-  const events = [];
-  unit.acted = true;
-  unit.cooldown = 3;
-  const tiles = abilityTiles(state, unit, tx, ty);
-  const hit = foes(state).filter((f) => tiles.some((t) => t.x >= f.x && t.x < f.x + f.w && t.y >= f.y && t.y < f.y + f.h));
-  if (unit.kind === 'bulwark') {
-    state.log.push(`${unit.name} drops the anchor. The quay jumps.`);
-    for (const f of hit) { applyDamage(state, f, 2, events); if (f.alive) resolvePush(state, unit, f, 2, events); }
-    for (const w of wardens(state)) if (w.alive && distToUnit(unit.x, unit.y, w) <= 1) w.shield += 2;
-  } else if (unit.kind === 'tidecaller') {
-    state.log.push(`${unit.name} calls the surge in.`);
-    for (const f of hit) resolvePush(state, unit, f, 1, events);
-    for (const w of wardens(state)) {
-      if (w.alive && w.hp < w.max) {
-        const amount = Math.min(2, w.max - w.hp);
-        w.hp += amount; state.stats.healed += amount;
-        events.push({ type: 'heal', x: w.x, y: w.y, text: `+${amount}` });
-      }
-    }
-  } else if (unit.kind === 'lancer') {
-    state.log.push(`${unit.name} skewers the whole line.`);
-    for (const f of hit) applyDamage(state, f, 3, events, unit.name);
-  } else {
-    state.log.push(`${unit.name} rings every bell at once.`);
-    for (const tile of tiles) {
-      const b = buildingAt(state, tile.x, tile.y);
-      if (b) damageBuilding(state, b, 1, events);
-    }
-    for (const f of hit) { applyDamage(state, f, 2, events); if (f.alive) resolvePush(state, unit, f, 1, events); }
+export function effectiveRange(state, unit) {
+  return unit.range + (state.lanterns.has(key(unit.x, unit.y)) && unit.range > 1 ? 1 : 0);
+}
+function coverBonus(state, target) {
+  for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]])
+    if (state.crates.has(key(target.x + dx, target.y + dy))) return 1;
+  return 0;
+}
+export function forecast(state, attacker, target) {
+  const ranged = attacker.range > 1;
+  const cover = ranged ? coverBonus(state, target) : 0;
+  const dmg = Math.max(1, attacker.dmg - cover);
+  return { dmg, cover, kills: dmg >= target.hp, shove: attacker.kind === 'brakeman' ? 1 : 0 };
+}
+export function attackTargets(state, unit) {
+  if (!unit.alive || unit.acted || state.over) return [];
+  const r = effectiveRange(state, unit);
+  return alive(state, unit.side === 'crew' ? 'foe' : 'crew').filter(t => dist(unit, t) <= r);
+}
+
+export function doMove(state, unit, x, y) {
+  if (!legalMoves(state, unit).some(m => m.x === x && m.y === y)) return false;
+  unit.x = x; unit.y = y; unit.moved = true;
+  return true;
+}
+
+function damage(state, target, dmg, source) {
+  target.hp -= dmg;
+  if (target.hp <= 0 && target.alive) {
+    target.alive = false;
+    if (target.side === 'foe') state.kills++;
+    log(state, `${target.name} goes down${source ? ' to ' + source : ''}.`);
   }
+}
+function shove(state, attacker, target) {
+  const dx = Math.sign(target.x - attacker.x), dy = Math.sign(target.y - attacker.y);
+  const nx = target.x + dx, ny = target.y + dy;
+  if (!inTrain(state, nx, ny) || isEngine(nx)) { damage(state, target, 2, 'the fall'); state.fell++; log(state, `${target.name} is shoved off the train.`); return; }
+  if (state.crates.has(key(nx, ny))) { damage(state, target, 2, 'a cargo crate'); return; }
+  if (!unitAt(state, nx, ny)) { target.x = nx; target.y = ny; }
+}
+
+export function doAttack(state, attacker, target) {
+  if (!attackTargets(state, attacker).includes(target)) return false;
+  const f = forecast(state, attacker, target);
+  attacker.acted = true;
+  log(state, `${attacker.name} hits ${target.name} for ${f.dmg}${f.cover ? ' (crate cover)' : ''}.`);
+  damage(state, target, f.dmg, attacker.weapon.toLowerCase());
+  if (target.alive && f.shove) shove(state, attacker, target);
   checkEnd(state);
-  return events;
+  return true;
 }
 
-// --- enemy brain: move, then paint the red --------------------------------
-function tileValue(state, x, y) {
-  let v = 0;
-  const u = unitAt(state, x, y);
-  if (u) v += u.side === 'player' ? 5 : -4;
-  if (buildingAt(state, x, y)) v += 3;
-  return v;
+export function abilityTargets(state, unit) {
+  if (!unit.alive || unit.acted || unit.cd > 0 || state.over) return [];
+  if (unit.kind === 'conductor') return alive(state, 'crew').filter(t => t.hp < t.maxHp && dist(unit, t) <= 3);
+  if (unit.kind === 'sharpshooter') return alive(state, 'foe').filter(t => t.y === unit.y && Math.abs(t.x - unit.x) <= 6);
+  return [];
+}
+export function canAbility(state, unit) {
+  if (!unit.alive || unit.acted || unit.cd > 0 || state.over) return false;
+  if (unit.kind === 'brakeman') return state.cutCharges > 0 && state.rearCol < 9;
+  if (unit.kind === 'stoker') return true;
+  return abilityTargets(state, unit).length > 0;
+}
+export function doAbility(state, unit, target) {
+  if (!canAbility(state, unit)) return false;
+  unit.acted = true; unit.cd = 3;
+  if (unit.kind === 'conductor' && target) {
+    const healed = Math.min(4, target.maxHp - target.hp);
+    target.hp += healed; log(state, `Mara rallies ${target.name} back up (+${healed} HP).`);
+  } else if (unit.kind === 'brakeman') {
+    state.cutCharges--; severRear(state, 'Ike cuts the coupling');
+  } else if (unit.kind === 'sharpshooter') {
+    const hits = abilityTargets(state, unit);
+    log(state, `Vera fires down the car. ${hits.length} raider${hits.length === 1 ? '' : 's'} hit.`);
+    for (const t of hits) damage(state, t, 3, 'the piercing line');
+  } else if (unit.kind === 'stoker') {
+    const repaired = Math.min(4, state.engineMax - state.engineHp);
+    state.engineHp += repaired;
+    log(state, `Bo stokes the boiler. Engine +${repaired} HP.`);
+    for (const t of alive(state, 'foe').filter(t => dist(unit, t) === 1)) damage(state, t, 2, 'hot coals');
+  } else return false;
+  checkEnd(state);
+  return true;
 }
 
-function enemyMove(state, unit) {
-  const reach = reachableTiles(state, unit);
-  const targets = [...wardens(state).filter((w) => w.alive), ...state.buildings.values()];
-  let best = { x: unit.x, y: unit.y, score: -Infinity };
-  for (const node of reach.values()) {
-    const nearest = Math.min(...targets.map((t) => distToUnit(node.x, node.y, t.w ? t : { ...t, w: 1, h: 1 })));
-    let score = -nearest * 2 - node.cost * 0.1 + nextRand(state) * 0.5;
-    if (unit.kind === 'spitter') score = -Math.abs(nearest - 3) * 2 + nextRand(state) * 0.5;
-    if (terrainAt(state, node.x, node.y).water) score -= 6;
-    if (score > best.score) best = { x: node.x, y: node.y, score };
+export function severRear(state, why) {
+  const [a, b] = rearSegment(state);
+  let fallen = 0, cargo = 0;
+  for (const u of alive(state)) {
+    if (u.x >= a && u.x <= b) { u.alive = false; fallen++; state.fell++; if (u.side === 'foe') state.kills++; }
   }
-  unit.x = best.x; unit.y = best.y;
+  for (const k of [...state.crates.keys()]) {
+    const c = state.crates.get(k);
+    if (c.x >= a && c.x <= b) { state.crates.delete(k); cargo++; state.cargoLost++; }
+  }
+  state.fx = { type: 'cut', from: a, to: b, round: state.round };
+  state.rearCol += SEG;
+  state.banner = `CAR CUT — ${fallen} FALL`;
+  log(state, `${why}. Columns ${a + 1}–${b + 1} drop into the dark. ${fallen} fall, ${cargo} cargo lost.`);
+  checkEnd(state);
 }
 
-export function planTelegraphs(state) {
-  state.telegraphs = [];
-  for (const foe of foes(state)) {
-    let tiles = [];
-    if (foe.boss) {
-      let best = { tiles: [], score: -Infinity };
-      for (const [dx, dy] of DIRS) {
-        const cand = [];
-        for (let a = 0; a < 2; a++) for (let b = 0; b < 2; b++) {
-          const x = dx > 0 ? foe.x + 2 + a : dx < 0 ? foe.x - 1 - a : foe.x + b;
-          const y = dy > 0 ? foe.y + 2 + a : dy < 0 ? foe.y - 1 - a : foe.y + b;
-          if (inGrid(x, y)) cand.push({ x, y });
-        }
-        const score = cand.reduce((s, t) => s + tileValue(state, t.x, t.y), 0) + nextRand(state);
-        if (score > best.score) best = { tiles: cand, score };
-      }
-      tiles = best.tiles;
-    } else if (foe.kind === 'spitter') {
-      let best = { tile: null, score: -Infinity };
-      for (let y = 0; y < GRID_H; y++) for (let x = 0; x < GRID_W; x++) {
-        const d = manhattan(foe.x, foe.y, x, y);
-        if (d < foe.min || d > foe.maxRange) continue;
-        const score = tileValue(state, x, y) * 3 - d * 0.1 + nextRand(state);
-        if (score > best.score) best = { tile: { x, y }, score };
-      }
-      tiles = best.tile ? [best.tile] : [];
-    } else {
-      let best = { tile: null, score: -Infinity };
-      for (const [dx, dy] of DIRS) {
-        const x = foe.x + dx, y = foe.y + dy;
-        if (!inGrid(x, y)) continue;
-        const score = tileValue(state, x, y) * 3 + nextRand(state);
-        if (score > best.score) best = { tile: { x, y }, score };
-      }
-      tiles = best.tile ? [best.tile] : [];
-    }
-    if (tiles.length) {
-      state.telegraphs.push({ unitId: foe.id, tiles, dmg: foe.dmg, label: KINDS[foe.kind].weapon });
-    }
+function foeTurn(state, foe) {
+  if (!foe.alive || state.over) return;
+  const crew = alive(state, 'crew');
+  if (!crew.length) return;
+  const danger = detachRound(state) && foe.x <= rearSegment(state)[1];
+  // Move: flee the falling car first, then close on the target.
+  const targetOf = () => {
+    if (foe.kind === 'sapper') return { x: 11, y: foe.y };
+    return crew.slice().sort((p, q) => dist(foe, p) - dist(foe, q))[0];
+  };
+  let steps = foe.move;
+  while (steps-- > 0) {
+    const t = targetOf();
+    const options = [[1, 0], [-1, 0], [0, 1], [0, -1]]
+      .map(([dx, dy]) => ({ x: foe.x + dx, y: foe.y + dy }))
+      .filter(p => inTrain(state, p.x, p.y) && !isEngine(p.x) && !state.crates.has(key(p.x, p.y)) && !unitAt(state, p.x, p.y));
+    if (!options.length) break;
+    const score = p => (danger && p.x <= rearSegment(state)[1] ? 100 : 0) + dist(p, t);
+    options.sort((p, q) => score(p) - score(q));
+    if (score(options[0]) >= score(foe) && !danger) break;
+    foe.x = options[0].x; foe.y = options[0].y;
+    if (!danger && dist(foe, t) <= foe.range && foe.kind !== 'sapper') break;
+  }
+  // Act: sapper hits the engine, others hit crew or cargo.
+  if (foe.kind === 'sapper' && foe.x >= 11) {
+    state.engineHp -= foe.dmg;
+    log(state, `Sapper charge tears at the engine (-${foe.dmg} HP).`);
+    checkEnd(state); return;
+  }
+  const targets = crew.filter(t => dist(foe, t) <= foe.range)
+    .sort((p, q) => p.hp - q.hp);
+  if (targets.length) {
+    const f = forecast(state, foe, targets[0]);
+    log(state, `${foe.name} hits ${targets[0].name} for ${f.dmg}.`);
+    damage(state, targets[0], f.dmg, foe.weapon.toLowerCase());
+    checkEnd(state); return;
+  }
+  const crate = [...state.crates.values()].find(c => dist(foe, c) === 1);
+  if (crate && foe.kind !== 'sapper') {
+    crate.hp -= foe.dmg;
+    if (crate.hp <= 0) { state.crates.delete(key(crate.x, crate.y)); state.cargoLost++; log(state, 'Raiders smash a cargo crate open.'); }
   }
 }
 
-export const telegraphAt = (state, x, y) =>
-  state.telegraphs.filter((t) => t.tiles.some((tile) => tile.x === x && tile.y === y));
-
-// Player ends the round: red tiles resolve, tide rises, foes move and re-paint.
-export function executeRound(state) {
-  const events = [];
-  for (const tele of [...state.telegraphs]) {
-    const foe = state.units.find((u) => u.id === tele.unitId);
-    if (!foe || !foe.alive) continue;
-    state.log.push(`${foe.name}: ${tele.label}.`);
-    const hitUnits = new Set();
-    for (const tile of tele.tiles) {
-      const u = unitAt(state, tile.x, tile.y);
-      if (u && !hitUnits.has(u.id)) { hitUnits.add(u.id); applyDamage(state, u, tele.dmg, events); }
-      const b = buildingAt(state, tile.x, tile.y);
-      if (b) damageBuilding(state, b, tele.dmg, events);
-      events.push({ type: 'slam', x: tile.x, y: tile.y, text: '' });
-    }
+export function endRound(state) {
+  if (state.over) return state;
+  state.banner = null;
+  for (const foe of alive(state, 'foe')) { foeTurn(state, foe); if (state.over) return state; }
+  if (detachRound(state) && state.rearCol < 9) {
+    severRear(state, 'The coupling gives way');
+    if (state.over) return state;
   }
-  state.telegraphs = [];
-  if (checkEnd(state)) return events;
-
-  const newTide = Math.max(0, state.round - 3);
-  if (newTide > state.tide) {
-    state.tide = newTide;
-    const y = GRID_H - 1 - state.tide;
-    if (y > 0) {
-      state.log.push(`The tide takes another row. The harbor is shrinking.`);
-      for (let x = 0; x < GRID_W; x++) {
-        const u = unitAt(state, x, y);
-        if (u) applyDamage(state, u, 2, events);
-        const b = buildingAt(state, x, y);
-        if (b) damageBuilding(state, b, 2, events);
-        state.terrain[y][x] = '~';
-      }
-    }
-  }
-  for (const u of state.units) {
-    if (u.alive && tilesOf(u).some((t) => terrainAt(state, t.x, t.y).water)) {
-      applyDamage(state, u, 1, events);
-    }
-  }
-  if (checkEnd(state)) return events;
-
   state.round++;
-  for (const w of wardens(state)) { w.moved = false; w.acted = false; w.cooldown = Math.max(0, w.cooldown - 1); }
-  if (state.round === 3 || state.round === 6) {
-    const spots = [[0, GRID_H - 2], [GRID_W - 1, GRID_H - 2], [5, 0]].filter(([x, y]) =>
-      !unitAt(state, x, y) && !buildingAt(state, x, y) && !terrainAt(state, x, y).water);
-    if (spots.length) {
-      const [x, y] = spots[Math.floor(nextRand(state) * spots.length)];
-      state.units.push(makeUnit('skitter', 'Skitter', x, y, state.difficulty));
-      state.log.push('Something else climbs out of the harbor.');
-      events.push({ type: 'spawn', x, y, text: 'new foe' });
-    }
+  if (state.round > state.map.station) {
+    state.over = true; state.winner = 'player';
+    log(state, 'Lanterns ahead. The Night Freight makes the station.');
+    return state;
   }
-  for (const foe of foes(state)) enemyMove(state, foe);
-  planTelegraphs(state);
-  state.log.push(`Round ${state.round}. The red is painted again.`);
-  if (state.log.length > 80) state.log = state.log.slice(-80);
-  return events;
+  for (const u of alive(state, 'crew')) { u.moved = false; u.acted = false; if (u.cd > 0) u.cd--; }
+  spawnWave(state, state.round);
+  if (detachRound(state)) log(state, 'Red hatch: the rear car falls at the end of this round. Get clear.');
+  checkEnd(state);
+  return state;
 }
 
 export function checkEnd(state) {
-  if (state.over) return true;
-  if (!boss(state).alive) {
-    state.over = true; state.winner = 'player';
-  } else if (integrity(state) <= 0 || wardens(state).every((w) => !w.alive)) {
-    state.over = true; state.winner = 'enemy';
-    state.log.push(integrity(state) <= 0 ? 'No building stands. The harbor is the Leviathan now.' : 'Every warden is down.');
-  }
-  return state.over;
+  if (state.over) return;
+  if (state.engineHp <= 0) { state.over = true; state.winner = 'foe'; log(state, 'The engine dies screaming. The train coasts to a stop.'); }
+  else if (!alive(state, 'crew').length) { state.over = true; state.winner = 'foe'; log(state, 'No crew left standing. The raiders take the train.'); }
 }
+
+export function grade(state) {
+  if (!state.over || state.winner !== 'player') return 'D';
+  const score = state.engineHp * 2 + alive(state, 'crew').length * 6 + state.crates.size * 3 - state.cargoLost * 2;
+  return score >= 62 ? 'S' : score >= 50 ? 'A' : score >= 38 ? 'B' : 'C';
+}
+export function cargoLeft(state) { return state.crates.size; }

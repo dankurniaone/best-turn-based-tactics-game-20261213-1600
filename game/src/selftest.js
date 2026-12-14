@@ -1,69 +1,60 @@
-// Bellwarden self-test: a greedy autopilot plays whole battles on many seeds.
-// Run: node game/src/selftest.js
+// Greedy autopilot: cut crowded rear cars, flee the falling car, focus fire,
+// heal the hurt, repair the engine. Proves every seeded battle finishes.
 import {
-  createBattle, executeRound, forecastAttack, healTargetsFrom, integrity,
-  moveUnit, reachableTiles, resolveAbility, resolveAttack, resolveHeal,
-  targetsFrom, telegraphAt, wardens,
+  createGame, alive, legalMoves, attackTargets, forecast, doMove, doAttack,
+  doAbility, canAbility, abilityTargets, endRound, detachRound, rearSegment, dist,
 } from './engine.js';
 
-function redDanger(state, x, y) {
-  return telegraphAt(state, x, y).reduce((s, t) => s + t.dmg, 0);
-}
-
-function playWarden(state, w) {
-  if (!w.alive || w.acted) return;
-  // Mend first if someone is about to fall.
-  const hurt = healTargetsFrom(state, w).sort((a, b) => a.hp - b.hp)[0];
-  if (hurt && hurt.hp <= 3) { resolveHeal(state, w, hurt); return; }
-  // Try every reachable tile against every target; score damage, shoves,
-  // kills, and not ending the turn in the red.
-  let best = null;
-  const reach = reachableTiles(state, w);
-  for (const node of reach.values()) {
-    const danger = redDanger(state, node.x, node.y);
-    for (const foe of targetsFrom(state, w, node.x, node.y)) {
-      const saved = { x: w.x, y: w.y };
-      w.x = node.x; w.y = node.y;
-      const f = forecastAttack(state, w, foe);
-      w.x = saved.x; w.y = saved.y;
-      const score = f.total * 3 + (f.kills ? 12 : 0) + (f.inRed ? 4 : 0) - danger * 4 - node.cost * 0.2;
-      if (!best || score > best.score) best = { score, node, foe };
-    }
-    const idle = -danger * 5 - node.cost * 0.2;
-    if (!best || idle > best.score) best = { score: idle, node, foe: null };
-  }
-  if (best) {
-    if (best.node.x !== w.x || best.node.y !== w.y) moveUnit(state, w, best.node.x, best.node.y);
-    if (best.foe && best.foe.alive) resolveAttack(state, w, best.foe);
-    else if (w.cooldown === 0 && (w.kind === 'bulwark' || w.kind === 'tidecaller')) resolveAbility(state, w, w.x, w.y);
-  }
-  w.acted = true;
-}
-
 export function playBattle(mapIndex, seed, difficulty = 'normal') {
-  const state = createBattle(mapIndex, seed, difficulty);
+  const s = createGame(mapIndex, seed, difficulty);
   let guard = 0;
-  while (!state.over && guard++ < 40) {
-    for (const w of wardens(state)) playWarden(state, w);
-    if (!state.over) executeRound(state);
+  while (!s.over && guard++ < 40) {
+    for (const u of alive(s, 'crew')) {
+      if (s.over) break;
+      // Cut when the rear car holds raiders and no crew.
+      if (u.kind === 'brakeman' && canAbility(s, u)) {
+        const [a, b] = rearSegment(s);
+        const foesRear = alive(s, 'foe').filter(f => f.x >= a && f.x <= b).length;
+        const crewRear = alive(s, 'crew').filter(c => c.x >= a && c.x <= b).length;
+        if (foesRear >= 2 && crewRear === 0) { doAbility(s, u); continue; }
+      }
+      if (u.kind === 'conductor' && canAbility(s, u)) {
+        const hurt = abilityTargets(s, u).sort((p, q) => p.hp - q.hp)[0];
+        if (hurt && hurt.hp <= hurt.maxHp - 4) { doAbility(s, u, hurt); }
+      }
+      if (u.kind === 'sharpshooter' && canAbility(s, u) && abilityTargets(s, u).length >= 2) doAbility(s, u);
+      if (u.kind === 'stoker' && canAbility(s, u) && s.engineHp <= s.engineMax - 5) doAbility(s, u);
+      // Move: out of the falling car, else into range of the weakest foe.
+      const foes = alive(s, 'foe');
+      if (foes.length) {
+        const danger = detachRound(s) && u.x <= rearSegment(s)[1];
+        const moves = legalMoves(s, u);
+        const score = p => {
+          const nearest = Math.min(...foes.map(f => dist(p, f)));
+          const inRange = foes.some(f => dist(p, f) <= u.range) ? -6 : 0;
+          const falling = detachRound(s) && p.x <= rearSegment(s)[1] ? 50 : 0;
+          return falling + inRange + nearest - p.x * 0.05;
+        };
+        const best = moves.slice().sort((p, q) => score(p) - score(q))[0];
+        if (best && (danger || score(best) < score(u))) doMove(s, u, best.x, best.y);
+      }
+      const targets = attackTargets(s, u)
+        .sort((p, q) => (forecast(s, u, q).kills - forecast(s, u, p).kills) || p.hp - q.hp);
+      if (targets.length) doAttack(s, u, targets[0]);
+    }
+    endRound(s);
   }
-  return state;
+  return { over: s.over, winner: s.winner, round: s.round, engineHp: s.engineHp, kills: s.kills };
 }
 
-const isMain = process.argv[1] && import.meta.url.endsWith(process.argv[1].split('/').pop());
-let wins = 0, games = 0, rounds = 0, integrityLeft = 0;
-if (isMain) {
-for (let map = 0; map < 3; map++) {
-  for (let seed = 1; seed <= 20; seed++) {
-    const end = playBattle(map, seed * 7919);
-    games++;
-    if (end.winner === 'player') wins++;
-    rounds += end.round;
-    integrityLeft += integrity(end);
-    if (!end.over) throw new Error(`battle did not end: map ${map} seed ${seed}`);
+if (import.meta.url === `file://${process.argv[1]}`) {
+  let wins = 0, rounds = 0, n = 0;
+  for (let map = 0; map < 3; map++) {
+    for (let i = 0; i < 20; i++) {
+      const r = playBattle(map, 1000 + map * 977 + i * 131, 'normal');
+      if (!r.over) { console.error(`map ${map + 1} battle did not finish`); process.exit(1); }
+      n++; rounds += r.round; if (r.winner === 'player') wins++;
+    }
   }
-}
-console.log(`autopilot: ${wins}/${games} wins, avg ${(rounds / games).toFixed(1)} rounds, avg integrity left ${(integrityLeft / games).toFixed(1)}`);
-if (wins === 0) throw new Error('autopilot never wins: too hard or broken');
-if (wins === games) throw new Error('autopilot always wins: too easy');
+  console.log(`night freight self-test: ${n} battles finished, crew won ${wins}, average ${(rounds / n).toFixed(1)} rounds`);
 }

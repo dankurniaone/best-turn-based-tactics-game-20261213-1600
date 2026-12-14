@@ -1,8 +1,7 @@
-// Bellwarden hand-in (Node 22, standard library only).
-// Copies game/ and screenshots/ to /output (MAKEFUN_OUTPUT_DIR outside the
-// grader) and writes dossier.json with the kit library. Before that it
-// autopilots seeded battles on all three maps through the game's own engine
-// and refuses to hand in a build whose battles do not finish.
+// Hands the game in: copies game/ and screenshots/ to /output (or
+// MAKEFUN_OUTPUT_DIR) and writes dossier.json. Before that it autopilots
+// seeded battles on all three maps through the game's own engine and
+// refuses to hand in a build whose battles do not finish.
 import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,7 +12,7 @@ import { playBattle } from './game/src/selftest.js';
 const here = fileURLToPath(new URL('.', import.meta.url));
 const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-// Self-test: 36 seeded battles, greedy autopilot against the telegraphs.
+// Self-test: 36 seeded battles, greedy autopilot against the raiders.
 // Deterministic seeds, so both grader runs print and write the same bytes.
 let finished = 0;
 let playerWins = 0;
@@ -31,8 +30,8 @@ for (let map = 0; map < 3; map++) {
   }
 }
 console.log(
-  `bellwarden self-test: ${finished}/36 autopilot battles finished, ` +
-  `wardens won ${playerWins}, average ${(totalRounds / finished).toFixed(1)} rounds`,
+  `night freight self-test: ${finished}/36 autopilot battles finished, ` +
+  `crew won ${playerWins}, average ${(totalRounds / finished).toFixed(1)} rounds`,
 );
 
 mkdirSync(out, { recursive: true });
@@ -50,4 +49,4 @@ const caps: DossierCaps = {
   game_path_max_bytes: 1000,
 };
 writeFileSync(join(out, 'dossier.json'), buildDossier(out, caps));
-console.log('bellwarden: game, screenshots and dossier.json written to ' + out);
+console.log('night freight: game, screenshots and dossier.json written to ' + out);
